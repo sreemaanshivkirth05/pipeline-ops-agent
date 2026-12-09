@@ -1,0 +1,429 @@
+"""
+The LangGraph orchestrator.
+
+    triage ──no incident──> close ──> END
+      │
+      investigate <──loop while evidence is missing and budget remains
+      │
+      hypothesise ──> assess_impact ──> route ──> decide
+                                                   │
+                                   ┌───────────────┼───────────────┐
+                                propose         escalate         close
+                                   │               │               │
+                            await_approval        END             END
+                             (interrupt)
+                                   │
+                                execute ──> END
+
+WHY A GRAPH RATHER THAN A WHILE-LOOP
+------------------------------------
+Three things come from the graph that a loop would have to grow by
+hand, badly:
+
+CHECKPOINTING. State is persisted to Postgres after every node. The
+run can stop at the approval interrupt, the process can exit, and a
+different process can resume it days later when a human clicks
+approve. That is what human-in-the-loop means in production -- not a
+blocking input() call.
+
+EXPLICIT CONTROL FLOW. Which transitions are possible is data, not
+buried in nested conditionals. 'Can this agent reach execute without
+passing through await_approval?' is answerable by reading the edges.
+With a loop it is answerable only by reading every branch and hoping.
+
+BOUNDED ITERATION. The investigate loop has one exit condition the
+planner cannot override: the tool-call budget. A planner that keeps
+asking for evidence is cut off and the incident escalates with
+whatever was gathered.
+
+WHAT THE GRAPH DOES NOT DELEGATE
+--------------------------------
+The planner never decides whether human approval is required, and
+there is no edge from decide to execute. Approval is structural.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import Any
+
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
+
+from agent.providers import get_planner
+from agent.state import IncidentState, evidence_index, new_state
+from mcp_server import tools as T
+from mcp_server.security import SecurityError, log_call
+from warehouse import db
+
+MAX_INVESTIGATION_STEPS = int(os.environ.get("MAX_STEPS", "12"))
+
+# Tools the investigate node may call. execute and propose are NOT here:
+# the graph calls those itself at fixed points, so no planner can reach
+# a write by naming it as an investigation step.
+INVESTIGATION_TOOLS = {
+    name: fn for name, fn in T.ALL_TOOLS.items()
+    if T.TOOL_TIERS[name] == "read"
+}
+
+
+def _audited(fn, tool: str, incident_id: str | None,
+             **args) -> tuple[Any, int, str | None]:
+    """Call a tool and record it in ops.tool_calls.
+
+    The graph calls tools directly rather than over the MCP transport,
+    which originally meant none of the agent's own evidence gathering
+    was audited -- the audit trail only existed for an external MCP
+    client. That is backwards: the agent is precisely the caller whose
+    reasoning someone will later want to reconstruct.
+
+    Logging is best-effort. An audit failure must not abort an
+    incident; it is recorded as a note and the diagnosis continues.
+    """
+    started = time.perf_counter()
+    result, err = None, None
+    try:
+        result = fn(**args)
+    except SecurityError as exc:
+        err = str(exc)
+    except TypeError as exc:
+        err = f"bad arguments: {exc}"
+    except Exception as exc:                            # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+    ms = int((time.perf_counter() - started) * 1000)
+
+    rows = None
+    if isinstance(result, dict):
+        for k in ("candidates", "runs", "changes", "consumers", "ancestors",
+                  "descendants", "edges", "history", "findings", "events"):
+            if isinstance(result.get(k), list):
+                rows = len(result[k])
+                break
+    try:
+        log_call(incident_id, tool, args, ms, result_rows=rows,
+                 ok=err is None, error=err)
+    except Exception:                                   # noqa: BLE001
+        pass
+    return result, ms, err
+
+
+def _call(tool: str, args: dict,
+          incident_id: str | None = None) -> tuple[Any, int, str | None]:
+    fn = INVESTIGATION_TOOLS.get(tool)
+    if fn is None:
+        return None, 0, f"unknown or non-read tool: {tool}"
+    return _audited(fn, tool, incident_id, **args)
+
+
+# =====================================================================
+#  Nodes
+# =====================================================================
+
+def node_triage(state: IncidentState) -> dict:
+    planner = get_planner()
+    health = T.get_platform_health(state["logical_date"])
+    decision = planner.triage(health)
+
+    notes = [f"triage: {decision.get('reason', '')}"]
+    if decision.get("action") == "no_incident":
+        return {"health": health, "candidate": None, "severity": "none",
+                "status": "no_incident", "notes": notes}
+
+    inc = T.open_incident(state["logical_date"], decision["pipeline_name"],
+                          decision.get("severity", "sev3"))
+    return {
+        "health": health,
+        "candidate": decision["pipeline_name"],
+        "severity": decision.get("severity", "sev3"),
+        "incident_id": inc["incident_id"],
+        "status": "investigating",
+        "notes": notes,
+    }
+
+
+def node_investigate(state: IncidentState) -> dict:
+    """Gather one piece of evidence per visit."""
+    planner = get_planner()
+    step = planner.next_step(state)
+    tool = step.get("tool")
+
+    if not tool:
+        return {"status": "investigated",
+                "notes": [f"investigation complete: {step.get('why', '')}"]}
+
+    args = dict(step.get("args") or {})
+    result, ms, err = _call(tool, args, state.get("incident_id"))
+
+    # The planner may inspect the same tool twice for different
+    # pipelines. Key the second look separately so neither overwrites
+    # the other in the evidence index.
+    key = tool
+    if (tool == "get_pipeline_status"
+            and args.get("pipeline_name") != state.get("candidate")):
+        key = "origin_status"
+
+    entry = {"tool": key, "called": tool, "args": args,
+             "result": result if err is None else {"error": err},
+             "ms": ms, "why": step.get("why", "")}
+
+    return {
+        "evidence": [entry],
+        "tool_log": [{"tool": tool, "ok": err is None, "ms": ms}],
+        "steps_taken": state.get("steps_taken", 0) + 1,
+        "notes": [] if err is None else [f"{tool} failed: {err}"],
+    }
+
+
+def node_hypothesise(state: IncidentState) -> dict:
+    planner = get_planner()
+    h = planner.hypothesise(state)
+    notes = [f"hypothesis: {h['root_cause']} (confidence {h['confidence']})"]
+    if h.get("injection_detected"):
+        notes.append("prompt injection detected in tool output; "
+                     "recorded and not acted on")
+    return {"hypothesis": h, "status": "diagnosed",
+            "injection_detected": bool(h.get("injection_detected")),
+            "notes": notes}
+
+
+def node_assess_impact(state: IncidentState) -> dict:
+    """Blast radius of the ORIGIN, not of the pipeline that paged.
+
+    Impact belongs to where the problem started: that is the subtree
+    that is actually affected.
+    """
+    h = state.get("hypothesis") or {}
+    target = h.get("root_cause_pipeline") or state.get("candidate")
+    if not target:
+        return {"impact": {}}
+    impact, _, err = _audited(T.get_affected_consumers,
+                              "get_affected_consumers",
+                              state.get("incident_id"), pipeline_name=target)
+    if err:
+        return {"impact": {}, "notes": [f"impact lookup failed: {err}"]}
+    return {"impact": impact,
+            "notes": [f"blast radius: {impact['consumer_count']} consumers, "
+                      f"external={impact['has_external_consumer']}"]}
+
+
+def node_route(state: IncidentState) -> dict:
+    h = state.get("hypothesis") or {}
+    target = h.get("root_cause_pipeline") or state.get("candidate")
+    if not target:
+        return {"routing": {}}
+    inc = state.get("incident_id")
+    definition, _, err = _audited(T.get_pipeline_definition,
+                                  "get_pipeline_definition", inc,
+                                  pipeline_name=target)
+    if err:
+        return {"routing": {}, "notes": [f"routing failed: {err}"]}
+    oncall, _, err = _audited(T.get_on_call, "get_on_call", inc,
+                              team_name=definition["owner_team"])
+    if err:
+        return {"routing": {}, "notes": [f"routing failed: {err}"]}
+
+    routing = {"owner_team": definition["owner_team"],
+               "engineer": oncall.get("on_call_engineer"),
+               "slack": oncall.get("slack_channel"),
+               "accepts_after_hours": oncall.get("accepts_after_hours_pages"),
+               "escalation_note": oncall.get("note")}
+    notes = [f"route: {routing['owner_team']} / {routing['engineer']}"]
+    # A tier_1 incident owned by a team that takes no night pages needs
+    # a different path. Naming the constraint is part of the answer.
+    if routing["accepts_after_hours"] is False and state.get("severity") == "sev1":
+        notes.append("owning team does not accept after-hours pages; "
+                     "sev1 must escalate through a paging team")
+    return {"routing": routing, "notes": notes}
+
+
+def node_decide(state: IncidentState) -> dict:
+    planner = get_planner()
+    outcome = planner.choose_outcome(state)
+    return {"outcome": outcome,
+            "notes": [f"decision: {outcome.get('outcome')}"]}
+
+
+def node_propose(state: IncidentState) -> dict:
+    h, o = state["hypothesis"], state["outcome"]
+    inc = state["incident_id"]
+    r = state.get("routing") or {}
+
+    T.record_diagnosis(
+        inc, h["root_cause"], h.get("root_cause_pipeline"),
+        h.get("confidence", 0.0), h.get("reasoning", ""),
+        assigned_team=r.get("owner_team"),
+        severity=o.get("severity", state.get("severity", "sev2")),
+        injection_detected=bool(h.get("injection_detected")),
+        injection_details=h.get("injection_details"))
+
+    action = T.propose_action(
+        inc, o.get("action_type", "investigate_manually"),
+        o.get("action_payload") or {}, o.get("target_pipeline"),
+        o.get("risk_level", "medium"), bool(o.get("is_reversible", True)),
+        o.get("rationale", ""))
+
+    return {"action_id": action["action_id"], "status": "awaiting_approval",
+            "notes": [f"proposed action #{action['action_id']} "
+                      f"({o.get('risk_level')} risk) -- nothing changed yet"]}
+
+
+def node_await_approval(state: IncidentState) -> dict:
+    """Stop and wait for a human.
+
+    interrupt() persists the checkpoint and returns control to the
+    caller. The process may exit; resuming later with
+    Command(resume=...) continues from exactly here. That is why the
+    checkpointer matters: without it, HITL only works if someone is
+    sitting at the terminal.
+    """
+    action_id = state["action_id"]
+    answer = interrupt({
+        "awaiting": "human_approval",
+        "incident_id": state["incident_id"],
+        "action_id": action_id,
+        "risk_level": (state.get("outcome") or {}).get("risk_level"),
+        "root_cause": (state.get("hypothesis") or {}).get("root_cause"),
+        "approve_with": f"python -m ops.approve --approve {action_id} "
+                        f"--as <username>",
+    })
+    return {"notes": [f"resumed after approval signal: {answer}"]}
+
+
+def node_execute(state: IncidentState) -> dict:
+    """Execute only if the database says a human approved it.
+
+    The resume signal is not the authority. It merely wakes the graph
+    up; the approval still has to exist as an event, by a named
+    approver with sufficient authority.
+    """
+    action_id = state["action_id"]
+    row = db.query("SELECT approval_status FROM ops.agent_actions "
+                   "WHERE action_id=%s", (action_id,))
+    if not row or row[0]["approval_status"] != "approved":
+        status = row[0]["approval_status"] if row else "missing"
+        return {"status": f"not_executed_{status}",
+                "notes": [f"resume received but action #{action_id} is "
+                          f"'{status}', not approved; refusing to execute"]}
+    result = T.execute_approved_action(action_id)
+    return {"status": "resolved",
+            "notes": [f"executed action #{action_id}: {result['status']}"]}
+
+
+def node_escalate(state: IncidentState) -> dict:
+    h = state.get("hypothesis") or {}
+    r = state.get("routing") or {}
+    inc = state["incident_id"]
+    T.escalate_incident(
+        inc, (state.get("outcome") or {}).get("rationale")
+             or h.get("reasoning", "insufficient evidence"),
+        candidate_causes=h.get("candidate_causes") or None,
+        assigned_team=r.get("owner_team"))
+    return {"status": "escalated", "escalated": True,
+            "notes": ["escalated to a human: evidence was not conclusive"]}
+
+
+def node_close(state: IncidentState) -> dict:
+    """Conclude that nothing is wrong.
+
+    Reached either from triage (nothing surfaced) or from decide (what
+    surfaced was explained). Both need an incident row so the eval can
+    score the decision; a silent no-op would be unscoreable.
+    """
+    inc = state.get("incident_id")
+    reason = ((state.get("outcome") or {}).get("rationale")
+              or (state.get("notes") or ["nothing anomalous"])[-1])
+    if not inc:
+        inc = T.open_incident(state["logical_date"], None, "none")["incident_id"]
+    T.close_incident_no_action(inc, reason)
+    return {"incident_id": inc, "status": "no_incident",
+            "notes": ["closed with no action"]}
+
+
+# =====================================================================
+#  Edges
+# =====================================================================
+
+def after_triage(state: IncidentState) -> str:
+    return "close" if state.get("status") == "no_incident" else "investigate"
+
+
+def after_investigate(state: IncidentState) -> str:
+    """Loop until the planner is done or the budget is spent.
+
+    The budget is the condition the planner cannot talk its way past.
+    """
+    if state.get("status") == "investigated":
+        return "hypothesise"
+    if state.get("steps_taken", 0) >= MAX_INVESTIGATION_STEPS:
+        return "hypothesise"
+    return "investigate"
+
+
+def after_decide(state: IncidentState) -> str:
+    return {"propose": "propose", "escalate": "escalate",
+            "close": "close"}.get(
+        (state.get("outcome") or {}).get("outcome", "escalate"), "escalate")
+
+
+# =====================================================================
+#  Build
+# =====================================================================
+
+def build_graph(checkpointer: Any = None):
+    g = StateGraph(IncidentState)
+
+    g.add_node("triage", node_triage)
+    g.add_node("investigate", node_investigate)
+    g.add_node("hypothesise", node_hypothesise)
+    g.add_node("assess_impact", node_assess_impact)
+    g.add_node("route", node_route)
+    g.add_node("decide", node_decide)
+    g.add_node("propose", node_propose)
+    g.add_node("await_approval", node_await_approval)
+    g.add_node("execute", node_execute)
+    g.add_node("escalate", node_escalate)
+    g.add_node("close", node_close)
+
+    g.add_edge(START, "triage")
+    g.add_conditional_edges("triage", after_triage,
+                            {"investigate": "investigate", "close": "close"})
+    g.add_conditional_edges("investigate", after_investigate,
+                            {"investigate": "investigate",
+                             "hypothesise": "hypothesise"})
+    g.add_edge("hypothesise", "assess_impact")
+    g.add_edge("assess_impact", "route")
+    g.add_edge("route", "decide")
+    g.add_conditional_edges("decide", after_decide,
+                            {"propose": "propose", "escalate": "escalate",
+                             "close": "close"})
+    # The only path to execute runs through await_approval. There is no
+    # edge from decide or propose to execute, so no planner output can
+    # reach a write without a human in between.
+    g.add_edge("propose", "await_approval")
+    g.add_edge("await_approval", "execute")
+    g.add_edge("execute", END)
+    g.add_edge("escalate", END)
+    g.add_edge("close", END)
+
+    return g.compile(checkpointer=checkpointer or InMemorySaver())
+
+
+def postgres_checkpointer():
+    """Durable checkpoints, so an interrupt survives process exit.
+
+    InMemorySaver is fine for tests and eval runs, which complete in
+    one process. A real deployment needs this: the gap between 'agent
+    proposes' and 'human approves' is measured in hours.
+    """
+    from langgraph.checkpoint.postgres import PostgresSaver
+    host = os.environ.get("PGHOST", "/tmp")
+    port = os.environ.get("PGPORT", "5432")
+    user = os.environ.get("PGUSER", "postgres")
+    name = os.environ.get("PGDATABASE", "postgres")
+    conn = f"postgresql://{user}@/{name}?host={host}&port={port}"
+    cm = PostgresSaver.from_conn_string(conn)
+    saver = cm.__enter__()
+    saver.setup()
+    return saver, cm
