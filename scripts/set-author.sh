@@ -32,10 +32,17 @@ git config user.name  "$NAME"
 git config user.email "$EMAIL"
 echo "local identity set: $NAME <$EMAIL>"
 
-if ! git log --format='%an' | grep -q '^UNSET-AUTHOR$'; then
+# NOTE: do not write this as `git log ... | grep -q`. With
+# `set -o pipefail`, grep -q exits as soon as it matches, git log gets
+# SIGPIPE, and the pipeline reports failure *because* a match was found
+# -- inverting the test. grep -c consumes all input, so it is safe.
+placeholders=$(git log --format='%an' | grep -c '^UNSET-AUTHOR$' || true)
+
+if [[ "$placeholders" -eq 0 ]]; then
   echo "no placeholder commits to rewrite"
   exit 0
 fi
+echo "found $placeholders placeholder commit(s)"
 
 echo "rewriting placeholder commits..."
 
