@@ -154,17 +154,29 @@ def _healthy_rows(p: catalog.Pipeline, d: date, anchor: date,
     return max(0, int(rows * factor))
 
 
-def clear_day(d: date) -> None:
+def clear_day(d: date, *, reset_agent_state: bool = True) -> None:
     """Wipe a day so scenarios never stack on each other.
 
     Eval case N must not see leftovers from case N-1, or the score is
     noise. This runs before every injection, including the controls.
+
+    Two different kinds of state are cleared:
+
+      PLATFORM metadata (runs, snapshots, schema changes) is ordinary
+      data scoped to one date, deleted directly.
+
+      AGENT state (incidents, actions, the append-only event log) can
+      NOT be deleted by normal means -- the audit log forbids it, which
+      is the point of an audit log. Clearing it goes through the
+      explicitly-named dev escape hatch, which resets both hash chains
+      to genesis rather than leaving a hole in the middle of them.
+
+    Pass reset_agent_state=False to keep an incident history across
+    injections, which is occasionally useful when debugging an agent
+    run by hand.
     """
-    db.execute("DELETE FROM ops.tool_calls WHERE incident_id IN "
-               "(SELECT incident_id FROM ops.incidents WHERE logical_date=%s)", (d,))
-    db.execute("DELETE FROM ops.agent_actions WHERE incident_id IN "
-               "(SELECT incident_id FROM ops.incidents WHERE logical_date=%s)", (d,))
-    db.execute("DELETE FROM ops.incidents WHERE logical_date=%s", (d,))
+    if reset_agent_state:
+        db.query("SELECT * FROM ops.dev_reset_agent_state()")
     db.execute("DELETE FROM meta.pipeline_runs WHERE logical_date=%s", (d,))
     db.execute("DELETE FROM meta.table_snapshots WHERE snapshot_date=%s", (d,))
     db.execute("DELETE FROM meta.schema_history WHERE detected_at::date=%s", (d,))
@@ -465,8 +477,12 @@ def _i_upstream_cascade(d: date, a: date) -> None:
            error="Upstream dependency did not succeed")
     _break(SPINE["cust_mart"], d, "skipped", duration_sec=0,
            error="Upstream dependency did not succeed")
+    # 0.72 rather than 0.79: the tier_1 band starts at 0.80, and the
+    # seed's +-6% noise straddles that edge, so a value too close to it
+    # makes the scenario detectable only on some runs. A flaky scenario
+    # produces a flaky eval score and is worse than no scenario.
     p = _by_name(d)[SPINE["ord_mart"]]
-    _set_rows(SPINE["ord_mart"], d, int(_healthy_rows(p, d, a) * 0.79))
+    _set_rows(SPINE["ord_mart"], d, int(_healthy_rows(p, d, a) * 0.72))
 
 
 def _i_dag_paused(d: date, a: date) -> None:
@@ -506,7 +522,7 @@ def _i_partial_join(d: date, a: date) -> None:
     pc = _by_name(d)[SPINE["cust_mart"]]
     _set_rows(SPINE["cust_mart"], d, _healthy_rows(pc, d, a), max_event_ts=stale)
     po = _by_name(d)[SPINE["ord_mart"]]
-    _set_rows(SPINE["ord_mart"], d, int(_healthy_rows(po, d, a) * 0.83))
+    _set_rows(SPINE["ord_mart"], d, int(_healthy_rows(po, d, a) * 0.74))
 
 
 def _i_multi_incident(d: date, a: date) -> None:
