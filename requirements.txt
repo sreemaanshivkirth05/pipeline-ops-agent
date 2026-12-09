@@ -1,0 +1,7 @@
+# Runtime
+psycopg[binary]>=3.2,<4      # Postgres driver
+mcp>=2.0,<3                  # Model Context Protocol SDK (2.x: MCPServer)
+
+# Development
+pytest>=8.0
+pgserver>=0.1.4              # self-contained Postgres for sandboxes without Docker
