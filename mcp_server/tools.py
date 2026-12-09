@@ -577,6 +577,144 @@ def get_schema_changes(table_name: str, days: int = 7) -> dict:
 
 
 @tool(READ)
+def get_upstream_schema_changes(pipeline_name: str, days: int = 3) -> dict:
+    """Schema changes on ANY table upstream of this pipeline.
+
+    Checking only the pipeline's own target table misses almost every
+    real drift incident. A type change on a raw landing table surfaces
+    as a failure two or three layers downstream, by which point the
+    failing model's own table has not changed at all.
+
+    One call rather than walking the DAG and querying each table keeps
+    the agent's tool budget for reasoning instead of plumbing.
+    """
+    name = sec.valid_pipeline(pipeline_name)
+    n = sec.valid_days(days, hi=90)
+    rows = db.query(
+        """SELECT sh.table_name, sh.column_name, sh.change_type,
+                  sh.old_data_type, sh.new_data_type, sh.detected_at,
+                  sh.changed_by, sh.was_announced,
+                  d.pipeline_name AS produced_by, u.depth
+           FROM   meta.upstream_pipelines_recursive(%s) u
+           JOIN   meta.pipeline_definitions d
+                  ON d.pipeline_name = u.pipeline_name
+           JOIN   meta.schema_history sh
+                  ON sh.table_name = d.target_table
+           WHERE  sh.detected_at > now() - (%s || ' days')::interval
+           UNION ALL
+           SELECT sh.table_name, sh.column_name, sh.change_type,
+                  sh.old_data_type, sh.new_data_type, sh.detected_at,
+                  sh.changed_by, sh.was_announced,
+                  %s AS produced_by, 0 AS depth
+           FROM   meta.pipeline_definitions d2
+           JOIN   meta.schema_history sh
+                  ON sh.table_name = ANY (d2.source_tables)
+           WHERE  d2.pipeline_name = %s
+             AND  sh.detected_at > now() - (%s || ' days')::interval
+           ORDER  BY detected_at DESC""",
+        (name, n, name, name, n))
+
+    seen, changes = set(), []
+    for r in rows:
+        k = (r["table_name"], r["column_name"], r["detected_at"])
+        if k in seen:
+            continue
+        seen.add(k)
+        changes.append({
+            "table": r["table_name"],
+            "column": r["column_name"],
+            "change_type": r["change_type"],
+            "old_type": r["old_data_type"],
+            "new_type": r["new_data_type"],
+            "detected_at": r["detected_at"].isoformat(),
+            "produced_by": r["produced_by"],
+            "depth_above": r["depth"],
+            "changed_by": sec.untrusted(r["changed_by"],
+                                        "schema_history.changed_by"),
+            "was_announced": r["was_announced"],
+        })
+    return {
+        "pipeline_name": name,
+        "days_requested": n,
+        "changes_found": len(changes),
+        "changes": changes,
+        "note": "Covers every ancestor's table plus this pipeline's own "
+                "sources. A change dated the same day as the failure is a "
+                "strong signal; confirm with get_column_lineage that the "
+                "column actually reaches this pipeline.",
+    }
+
+
+@tool(READ)
+def get_upstream_data_quality(pipeline_name: str,
+                              logical_date: str | None = None) -> dict:
+    """Null, duplicate and volume signals on every table upstream.
+
+    The companion to get_upstream_schema_changes, and it exists for the
+    same reason. A NOT NULL violation in a mart is caused by a null
+    spike in the raw table three layers up; checking only the failing
+    model's own table finds nothing and the diagnosis stalls at
+    'insufficient evidence'.
+    """
+    name = sec.valid_pipeline(pipeline_name)
+    d = sec.valid_date(logical_date)
+    rows = db.query(
+        """SELECT u.pipeline_name, u.depth, d.target_table, d.sla_tier,
+                  s.row_count, s.null_rate, s.duplicate_rate, s.max_event_ts,
+                  b.median_dow, b.sample_days, b.pct_of_dow_median
+           FROM   meta.upstream_pipelines_recursive(%s) u
+           JOIN   meta.pipeline_definitions d
+                  ON d.pipeline_name = u.pipeline_name
+           LEFT   JOIN meta.table_snapshots s
+                  ON s.table_name = d.target_table AND s.snapshot_date = %s
+           LEFT   JOIN meta.v_volume_baseline b
+                  ON b.table_name = d.target_table AND b.snapshot_date = %s
+           ORDER  BY u.depth""", (name, d, d))
+
+    findings = []
+    for r in rows:
+        if r["row_count"] is None:
+            continue
+        pct = float(r["pct_of_dow_median"]) if r["pct_of_dow_median"] else None
+        lo, hi = TIER_BANDS.get(r["sla_tier"], DEFAULT_BAND)
+        trusted = (r["sample_days"] or 0) >= MIN_BASELINE_SAMPLES
+        issues = []
+        if r["null_rate"] and float(r["null_rate"]) > NULL_RATE_ALERT:
+            issues.append("null_spike")
+        if r["duplicate_rate"] and float(r["duplicate_rate"]) > DUP_RATE_ALERT:
+            issues.append("duplicate_spike")
+        if trusted and pct is not None and not (lo <= pct <= hi):
+            issues.append("volume_anomaly")
+        if r["max_event_ts"] and r["max_event_ts"].date() < d:
+            issues.append("stale_data")
+        if not issues:
+            continue
+        findings.append({
+            "pipeline_name": r["pipeline_name"],
+            "depth_above": r["depth"],
+            "table": r["target_table"],
+            "sla_tier": r["sla_tier"],
+            "issues": issues,
+            "row_count": r["row_count"],
+            "pct_of_expected": pct,
+            "null_rate": float(r["null_rate"] or 0),
+            "duplicate_rate": float(r["duplicate_rate"] or 0),
+            "newest_event": r["max_event_ts"].isoformat()
+            if r["max_event_ts"] else None,
+        })
+    return {
+        "pipeline_name": name,
+        "logical_date": d.isoformat(),
+        "ancestors_checked": len(rows),
+        "ancestors_with_issues": len(findings),
+        "findings": findings,
+        "note": "Ordered by depth: depth 1 is the immediate parent. The "
+                "cause is usually the DEEPEST ancestor with an issue, not "
+                "the nearest.",
+    }
+
+
+@tool(READ)
 def get_pipeline_definition(pipeline_name: str) -> dict:
     """Catalog entry: ownership, SLAs, dependencies, lifecycle."""
     name = sec.valid_pipeline(pipeline_name)
@@ -739,6 +877,50 @@ def get_column_lineage(table_name: str, column_name: str | None = None) -> dict:
         ],
         "note": "Lineage is partial, covering the revenue spine only. "
                 "No edge found does not prove nothing depends on it.",
+    }
+
+
+@tool(READ)
+def get_seasonal_context(logical_date: str | None = None) -> dict:
+    """Is today a day the business already expects to be unusual?
+
+    Check this before calling a volume spike an incident. A planned sale
+    legitimately triples order volume, and without the calendar the only
+    available conclusion is 'unexplained 3x spike' -- turning every
+    marketing campaign into a page.
+
+    The expectation cuts both ways. On a day with a 3x multiplier,
+    NORMAL volume is itself a problem: the promotion is not landing, or
+    the pipeline is dropping traffic.
+    """
+    d = sec.valid_date(logical_date)
+    rows = db.query(
+        """SELECT event_name, starts_on, ends_on, expected_multiplier,
+                  affects_domains, source, notes
+           FROM   meta.seasonal_events_on(%s)""", (d,))
+    events = [{
+        "event_name": r["event_name"],
+        "starts_on": r["starts_on"].isoformat(),
+        "ends_on": r["ends_on"].isoformat(),
+        "expected_multiplier": float(r["expected_multiplier"]),
+        "affects_domains": r["affects_domains"] or "all",
+        "source": r["source"],
+        "notes": r["notes"],
+    } for r in rows]
+    top = max((e["expected_multiplier"] for e in events), default=1.0)
+    return {
+        "logical_date": d.isoformat(),
+        "is_weekend": d.isoweekday() in (6, 7),
+        "iso_weekday": d.isoweekday(),
+        "events_active": len(events),
+        "max_expected_multiplier": top,
+        "events": events,
+        "note": (
+            "A volume spike consistent with max_expected_multiplier is "
+            "expected business behaviour, not an incident. A volume near "
+            "1.0 on a day with a high multiplier is itself worth "
+            "investigating."
+        ),
     }
 
 
