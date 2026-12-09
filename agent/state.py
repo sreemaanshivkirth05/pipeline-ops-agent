@@ -109,6 +109,7 @@ class IncidentState(TypedDict, total=False):
     # conclusions
     hypothesis: Hypothesis
     impact: dict[str, Any]
+    delegations: Annotated[list[dict[str, Any]], _extend]
     routing: dict[str, Any]
     outcome: Outcome
 
@@ -126,6 +127,7 @@ def new_state(logical_date: str, scenario_id: str | None = None) -> IncidentStat
         scenario_id=scenario_id,
         evidence=[],
         tool_log=[],
+        delegations=[],
         notes=[],
         steps_taken=0,
         budget_exhausted=False,

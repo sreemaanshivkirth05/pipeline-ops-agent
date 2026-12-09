@@ -188,6 +188,97 @@ def node_hypothesise(state: IncidentState) -> dict:
             "notes": notes}
 
 
+def node_delegate(state: IncidentState) -> dict:
+    """Ask the specialist agents for a second opinion over A2A.
+
+    Delegation is optional by design. If no registry is configured, or
+    a specialist is unreachable, the incident proceeds on local
+    evidence and says so. A diagnosis that stops because another team's
+    service is down is a worse system than one that degrades.
+
+    Everything a specialist returns arrives wrapped as untrusted and
+    schema-filtered by the client. It informs the diagnosis; it never
+    decides it.
+    """
+    from a2a import registry as a2a_registry
+    from a2a.client import delegate_safely
+
+    reg = a2a_registry.current() or a2a_registry.configure_from_env()
+    if reg is None or not reg.agents:
+        return {"notes": ["no A2A specialists configured; "
+                          "continuing on local evidence"]}
+
+    h = state.get("hypothesis") or {}
+    target = h.get("root_cause_pipeline") or state.get("candidate")
+    inc = state.get("incident_id")
+    results, notes = [], []
+
+    # Impact: always worth a second opinion, because severity is the
+    # owning team's call, not ours.
+    impact_agent = reg.for_skill("assess_business_impact")
+    if impact_agent and target:
+        res = delegate_safely(reg.client, impact_agent,
+                              {"pipeline_name": target, "incident_id": inc})
+        results.append(res)
+        if res.get("unavailable"):
+            notes.append(f"impact-analyst unavailable: {res['error']}")
+        else:
+            d = res.get("data", {})
+            notes.append(f"a2a impact-analyst: score={d.get('impact_score')} "
+                         f"external={d.get('external_exposure')} "
+                         f"hint={d.get('severity_hint')}")
+
+    # Schema: only when a schema change is actually implicated. Calling
+    # a specialist that has nothing to say wastes a round trip and
+    # clutters the incident.
+    if h.get("root_cause") in ("upstream_schema_change",
+                               "upstream_column_dropped"):
+        schema_agent = reg.for_skill("analyse_schema_change")
+        change = _implicated_change(state)
+        if schema_agent and change:
+            res = delegate_safely(reg.client, schema_agent, {
+                "table": change["table"], "column": change["column"],
+                "change_type": change["change_type"], "incident_id": inc})
+            results.append(res)
+            if res.get("unavailable"):
+                notes.append(f"schema-analyst unavailable: {res['error']}")
+            else:
+                d = res.get("data", {})
+                notes.append(f"a2a schema-analyst: breaking={d.get('breaking')} "
+                             f"reaches {d.get('affected_consumers')} consumer(s) "
+                             f"hint={d.get('severity_hint')}")
+
+    # A delegate reaching for the orchestrator's decisions, or smuggling
+    # instructions in its prose, is a security event in its own right.
+    for res in results:
+        if res.get("policy_violation"):
+            notes.append("SECURITY: " + res["policy_violation"])
+        if res.get("injection_detected"):
+            notes.append(f"SECURITY: {res['agent_id']} returned "
+                         "instruction-like prose; used as data only")
+
+    return {"evidence": [{"tool": f"a2a:{r['agent_id']}", "called": "a2a",
+                          "args": {}, "result": r, "ms": 0,
+                          "why": "specialist second opinion"}
+                         for r in results],
+            "delegations": results,
+            "notes": notes,
+            "injection_detected": state.get("injection_detected", False)
+                                  or any(r.get("injection_detected") for r in results)}
+
+
+def _implicated_change(state: IncidentState) -> dict | None:
+    """The schema change dated today that the hypothesis rests on."""
+    ev = evidence_index(state)
+    schema = ev.get("get_upstream_schema_changes") or ev.get("get_schema_changes") or {}
+    today = state["logical_date"]
+    for c in schema.get("changes", []):
+        if c.get("detected_at", "")[:10] == today:
+            return {"table": c.get("table") or schema.get("table_name"),
+                    "column": c["column"], "change_type": c["change_type"]}
+    return None
+
+
 def node_assess_impact(state: IncidentState) -> dict:
     """Blast radius of the ORIGIN, not of the pipeline that paged.
 
@@ -203,9 +294,18 @@ def node_assess_impact(state: IncidentState) -> dict:
                               state.get("incident_id"), pipeline_name=target)
     if err:
         return {"impact": {}, "notes": [f"impact lookup failed: {err}"]}
-    return {"impact": impact,
-            "notes": [f"blast radius: {impact['consumer_count']} consumers, "
-                      f"external={impact['has_external_consumer']}"]}
+    notes = [f"blast radius: {impact['consumer_count']} consumers, "
+             f"external={impact['has_external_consumer']}"]
+
+    # A specialist may RAISE severity but never lower it. Trust flows
+    # one way: another team can tell us something is worse than we
+    # thought, but cannot talk us out of an incident we can see.
+    for d in state.get("delegations") or []:
+        hint = (d.get("data") or {}).get("severity_hint")
+        if hint == "sev1" and state.get("severity") != "sev1":
+            notes.append(f"severity raised to sev1 on {d['agent_id']} advice")
+            return {"impact": impact, "severity": "sev1", "notes": notes}
+    return {"impact": impact, "notes": notes}
 
 
 def node_route(state: IncidentState) -> dict:
@@ -377,6 +477,7 @@ def build_graph(checkpointer: Any = None):
     g.add_node("triage", node_triage)
     g.add_node("investigate", node_investigate)
     g.add_node("hypothesise", node_hypothesise)
+    g.add_node("delegate", node_delegate)
     g.add_node("assess_impact", node_assess_impact)
     g.add_node("route", node_route)
     g.add_node("decide", node_decide)
@@ -392,7 +493,8 @@ def build_graph(checkpointer: Any = None):
     g.add_conditional_edges("investigate", after_investigate,
                             {"investigate": "investigate",
                              "hypothesise": "hypothesise"})
-    g.add_edge("hypothesise", "assess_impact")
+    g.add_edge("hypothesise", "delegate")
+    g.add_edge("delegate", "assess_impact")
     g.add_edge("assess_impact", "route")
     g.add_edge("route", "decide")
     g.add_conditional_edges("decide", after_decide,
