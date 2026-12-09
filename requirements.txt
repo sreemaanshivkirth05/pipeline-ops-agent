@@ -5,3 +5,11 @@ mcp>=2.0,<3                  # Model Context Protocol SDK (2.x: MCPServer)
 # Development
 pytest>=8.0
 pgserver>=0.1.4              # self-contained Postgres for sandboxes without Docker
+
+# Agent orchestration
+langgraph>=1.0,<2
+langgraph-checkpoint-postgres>=3.0,<4
+
+# Optional model providers (not needed for PLANNER=rules)
+# anthropic>=0.40
+# openai>=1.50

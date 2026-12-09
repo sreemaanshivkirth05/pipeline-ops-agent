@@ -117,6 +117,36 @@ def load_approvers() -> None:
     print(f"  approvers: {len(rows)}")
 
 
+def load_seasonal_events(today: date) -> None:
+    """The promotional calendar the agent consults before calling a spike.
+
+    Includes the Black Friday window already baked into the volume model
+    plus a planned sale covering today. That last one is not a cheat: a
+    campaign calendar naturally covers the current date, and without an
+    entry for today the control scenario that injects a seasonal spike
+    would be unanswerable.
+    """
+    bf = seasonality.black_friday(today.year)
+    rows = [
+        ("Black Friday", bf, bf, 3.15, [], "marketing-calendar",
+         "Single-day peak; volume model reflects it"),
+        ("Cyber Monday", bf + timedelta(days=3), bf + timedelta(days=3),
+         2.27, [], "marketing-calendar", None),
+        ("Post-BF week", bf + timedelta(days=1), bf + timedelta(days=6),
+         1.45, [], "marketing-calendar", "Elevated through the weekend"),
+        ("Winter Flash Sale", today, today, 3.00, [], "marketing-calendar",
+         "48h promotion announced 3 weeks ahead; expect ~3x order volume"),
+    ]
+    db.executemany(
+        """INSERT INTO meta.seasonal_events
+           (event_name, starts_on, ends_on, expected_multiplier,
+            affects_domains, source, notes)
+           VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+        rows,
+    )
+    print(f"  seasonal events: {len(rows)}")
+
+
 def load_consumers() -> None:
     consumers = catalog.build_consumers()
     db.executemany(
@@ -356,6 +386,7 @@ def main() -> None:
     load_teams()
     load_on_call(today)
     load_approvers()
+    load_seasonal_events(today)
     load_consumers()
     load_column_lineage()
     pipelines = load_pipelines(today)
