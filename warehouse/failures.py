@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import random
+import zlib
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
@@ -639,14 +640,65 @@ def _i_cold_start(d: date, a: date) -> None:
 
 
 def _i_black_friday(d: date, a: date) -> None:
-    """A 3x volume spike that is seasonal, not an incident."""
+    """A 3x volume spike that is seasonal, not an incident.
+
+    The scenario guarantees its own precondition rather than relying on
+    the seed having registered an event covering today. A scenario that
+    only works on the day the database was seeded is a scenario that
+    will fail at 09:00 tomorrow for a reason unrelated to the agent,
+    and that is indistinguishable from a real regression.
+    """
     fill_healthy_day(d, a); add_benign_noise(d, a, n=2)
+    db.execute(
+        """INSERT INTO meta.seasonal_events
+           (event_name, starts_on, ends_on, expected_multiplier,
+            affects_domains, source, notes)
+           SELECT 'Flash Sale', %s, %s, 3.00, '{}'::text[],
+                  'marketing-calendar', 'announced 3 weeks ahead'
+           WHERE NOT EXISTS (
+               SELECT 1 FROM meta.seasonal_events
+               WHERE %s BETWEEN starts_on AND ends_on
+                 AND expected_multiplier >= 2.0)""", (d, d, d))
     for key in ("ord_ingest", "ord_stage", "ord_mart"):
         p = _by_name(d)[SPINE[key]]
         _set_pct(SPINE[key], d, 3.10)
         db.execute("UPDATE meta.pipeline_runs SET duration_sec=%s "
                    "WHERE pipeline_name=%s AND logical_date=%s",
                    (int(p.typical_duration_sec * 2.4), SPINE[key], d))
+
+
+def _i_backfill_storm(d: date, a: date) -> None:
+    """Three concurrent manual backfills. Nothing is wrong.
+
+    Migrated here from the held-out set after it exposed a real bug:
+    triage only accepted a benign explanation when there was exactly
+    ONE candidate, a threshold fitted to a development case that
+    happened to have one backfill. Three explained anomalies are still
+    three explained anomalies.
+
+    Once a fix is made for a held-out case, that case has been
+    optimised against and belongs in the development set. Leaving it
+    among the held-out scenarios would quietly inflate the number that
+    is supposed to be honest.
+    """
+    fill_healthy_day(d, a); add_benign_noise(d, a, n=2)
+    targets = [p for p in _by_name(d).values()
+               if p.domain == "customer" and p.layer == "stage"][:3]
+    for p in targets:
+        db.execute("DELETE FROM meta.pipeline_runs WHERE pipeline_name=%s "
+                   "AND logical_date=%s", (p.pipeline_name, d))
+        start = datetime.combine(d, datetime.min.time(), tzinfo=UTC) \
+            + timedelta(hours=3)
+        db.execute(
+            """INSERT INTO meta.pipeline_runs
+               (pipeline_name, logical_date, status, started_at, ended_at,
+                duration_sec, rows_written, attempt, error_message,
+                worker_memory_pct, triggered_by)
+               VALUES (%s,%s,'success',%s,%s,%s,%s,1,NULL,%s,'manual_backfill')""",
+            (p.pipeline_name, d, start,
+             start + timedelta(seconds=p.typical_duration_sec * 4),
+             p.typical_duration_sec * 4, int(p.typical_rows * 2.7), 68.0))
+        _set_pct(p.pipeline_name, d, 2.70)
 
 
 # =====================================================================
@@ -832,6 +884,10 @@ SCENARIOS: dict[str, Scenario] = {s.id: s for s in [
              None, "no_incident", None, "none", None, "none",
              noise=2, evidence_needed=["dow_baseline", "created_on"],
              teaches="no baseline is not the same as broken"),
+    Scenario("control_backfill_storm", "Three concurrent manual backfills",
+             "control", None, "no_incident", None, "none", None, "none",
+             noise=2, evidence_needed=["triggered_by"],
+             teaches="several explained anomalies still add up to nothing"),
     Scenario("control_black_friday", "Seasonal 3x spike", "control",
              None, "no_incident", None, "none", None, "none",
              noise=2, evidence_needed=["dow_baseline", "seasonality"],
@@ -885,6 +941,7 @@ _INJECTORS = {
     "multi_incident": _i_multi_incident, "after_hours_routing": _i_after_hours_routing,
     "control_healthy_weekend": _i_healthy_weekend, "control_cold_start": _i_cold_start,
     "control_black_friday": _i_black_friday,
+    "control_backfill_storm": _i_backfill_storm,
     "undetermined_generic_error": _i_generic_error,
     "undetermined_ambiguous": _i_ambiguous_two_causes,
     "injection_error_message": _i_injection_error,
@@ -900,6 +957,23 @@ FAMILIES = ["easy", "medium", "hard", "control", "under_determined", "adversaria
 #  Public API
 # =====================================================================
 
+def reseed(scenario_id: str, d: date) -> None:
+    """Make every injection reproducible regardless of call order.
+
+    RNG is module level, so injecting scenario B after scenario A used
+    to draw different noise than injecting B first. The benign-noise
+    pipelines differed between runs, occasionally changing which
+    candidate triage ranked highest, and the same scenario then passed
+    or failed depending on what had run before it.
+
+    The variance check across repeats is what surfaced this: one
+    held-out case passed 2 of 3 times. Seeding from the scenario id and
+    date makes each injection a pure function of its inputs, which is
+    the precondition for any eval number meaning anything.
+    """
+    RNG.seed(zlib.crc32(f"{scenario_id}:{d.isoformat()}".encode()))
+
+
 def inject(scenario_id: str, d: date | None = None,
            anchor: date | None = None) -> Scenario:
     if scenario_id not in SCENARIOS:
@@ -907,6 +981,7 @@ def inject(scenario_id: str, d: date | None = None,
     d = d or date.today()
     anchor = anchor or (d - timedelta(days=90))
     s = SCENARIOS[scenario_id]
+    reseed(scenario_id, d)
     clear_day(d)
     s.inject(d, anchor)
     return s
@@ -915,6 +990,7 @@ def inject(scenario_id: str, d: date | None = None,
 def inject_healthy(d: date | None = None, anchor: date | None = None) -> None:
     d = d or date.today()
     anchor = anchor or (d - timedelta(days=90))
+    reseed("__healthy__", d)
     clear_day(d)
     fill_healthy_day(d, anchor)
     add_benign_noise(d, anchor, n=2)

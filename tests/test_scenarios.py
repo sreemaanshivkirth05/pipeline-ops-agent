@@ -77,7 +77,7 @@ def stale_tables(d: date = TODAY) -> int:
 # ---------------------------------------------------------------------
 
 def test_scenario_count():
-    assert len(failures.SCENARIOS) == 24
+    assert len(failures.SCENARIOS) == 25
 
 
 def test_every_family_is_represented():

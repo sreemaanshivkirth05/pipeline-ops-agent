@@ -134,8 +134,14 @@ def load_seasonal_events(today: date) -> None:
          2.27, [], "marketing-calendar", None),
         ("Post-BF week", bf + timedelta(days=1), bf + timedelta(days=6),
          1.45, [], "marketing-calendar", "Elevated through the weekend"),
-        ("Winter Flash Sale", today, today, 3.00, [], "marketing-calendar",
-         "48h promotion announced 3 weeks ahead; expect ~3x order volume"),
+        # A window, not a single day. Anchoring this to the seed date
+        # meant the calendar silently stopped covering "today" as soon
+        # as the clock rolled past midnight, and a control scenario that
+        # depended on it began failing for a reason that had nothing to
+        # do with the agent.
+        ("Winter Flash Sale", today - timedelta(days=3), today + timedelta(days=3),
+         3.00, [], "marketing-calendar",
+         "Promotion announced 3 weeks ahead; expect ~3x order volume"),
     ]
     db.executemany(
         """INSERT INTO meta.seasonal_events
