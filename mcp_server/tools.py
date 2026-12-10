@@ -253,7 +253,12 @@ def get_platform_health(logical_date: str | None = None) -> dict:
             "downstream_impact_score": impact,
             "priority_score": round(score, 2),
         })
-    ranked.sort(key=lambda x: -x["priority_score"])
+    # Tie-break by name. Postgres does not guarantee row order without
+    # ORDER BY, so the dict insertion order above varies between
+    # executions; with a plain score sort, two candidates on the same
+    # score swapped places between runs and the agent investigated a
+    # different pipeline each time. Reproducibility has to be explicit.
+    ranked.sort(key=lambda x: (-x["priority_score"], x["pipeline_name"]))
 
     totals = {r["status"]: r["c"] for r in db.query(
         "SELECT status, count(*) c FROM meta.v_latest_runs "
