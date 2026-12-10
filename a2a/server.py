@@ -23,7 +23,7 @@ import json
 import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from typing import Any
 
 from a2a import protocol as P
 from a2a.card import AgentCard, signed
@@ -103,7 +103,7 @@ class A2AAgent:
         try:
             data, summary = self.handle(payload)
             task.complete(data, summary)
-        except Exception as exc:                        # noqa: BLE001
+        except Exception as exc:
             # A specialist crashing must produce a failed TASK, not a
             # transport error. The caller then has a real answer to
             # reason about instead of an exception it will retry.
@@ -137,7 +137,7 @@ class A2AAgent:
                 header = self.headers.get("Authorization", "")
                 return header == f"Bearer {agent._token}"
 
-            def do_GET(self) -> None:          # noqa: N802
+            def do_GET(self) -> None:
                 # The card is public: a caller must be able to read it
                 # before it has decided whether to trust the agent.
                 if self.path.rstrip("/") in ("/.well-known/agent-card.json",
@@ -146,7 +146,7 @@ class A2AAgent:
                     return
                 self._send(404, {"error": "not found"})
 
-            def do_POST(self) -> None:         # noqa: N802
+            def do_POST(self) -> None:
                 if not self._authorised():
                     self._send(401, P.rpc_error(None, P.UNAUTHENTICATED,
                                                 "missing or invalid bearer token"))

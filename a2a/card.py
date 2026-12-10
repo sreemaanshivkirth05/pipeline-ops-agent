@@ -73,16 +73,14 @@ class AgentCard:
 
     def to_dict(self, *, include_signature: bool = True) -> dict:
         d = asdict(self)
-        if not include_signature:
-            d.pop(SIGNATURE_FIELD, None)
-        elif d.get(SIGNATURE_FIELD) is None:
+        if not include_signature or d.get(SIGNATURE_FIELD) is None:
             d.pop(SIGNATURE_FIELD, None)
         return d
 
     @classmethod
     def from_dict(cls, data: dict) -> AgentCard:
         skills = [Skill(**s) for s in data.get("skills", [])]
-        known = {f for f in cls.__dataclass_fields__}
+        known = set(cls.__dataclass_fields__)
         payload = {k: v for k, v in data.items() if k in known}
         payload["skills"] = skills
         return cls(**payload)

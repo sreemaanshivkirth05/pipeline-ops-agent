@@ -33,7 +33,6 @@ import json
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
 
 from a2a import protocol as P
 from a2a.card import AgentCard, verify
@@ -107,7 +106,7 @@ class A2AClient:
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
             raise A2AError(f"HTTP {exc.code} from {url}") from exc
-        except Exception as exc:                        # noqa: BLE001
+        except Exception as exc:
             raise A2AError(f"{type(exc).__name__} contacting {url}") from exc
         if len(raw) > MAX_RESPONSE_BYTES:
             raise A2AError("response exceeded size limit")

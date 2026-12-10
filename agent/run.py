@@ -15,7 +15,6 @@ is the correct ending for a proposal: nothing has changed yet.
 from __future__ import annotations
 
 import argparse
-import json
 import uuid
 from datetime import date, timedelta
 
@@ -95,7 +94,7 @@ def run_once(scenario_id: str | None, logical_date: date | None = None,
     if state.get("__interrupt__"):
         payload = state["__interrupt__"][0].value
         print()
-        print(f"  PAUSED      waiting for human approval")
+        print("  PAUSED      waiting for human approval")
         print(f"              {payload['approve_with']}")
         print(f"              then: python -m agent.run --resume {thread}")
     print(BAR)

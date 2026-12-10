@@ -32,10 +32,9 @@ import uuid
 from datetime import date, timedelta
 from typing import Any
 
-from warehouse import db
 from mcp_server import security as sec
-from mcp_server.security import (READ, PROPOSE, EXECUTE, SecurityError,
-                                 ApprovalRequired)
+from mcp_server.security import EXECUTE, PROPOSE, READ, ApprovalRequired, SecurityError
+from warehouse import db
 
 # Volume bands, per SLA tier.
 #
@@ -464,8 +463,8 @@ def get_volume_baseline(table_name: str, logical_date: str | None = None,
             for r in rows[:n]
         ],
     }
-    if pct_dow is not None and pct_naive is not None:
-        if _volume_verdict(pct_naive, tier) != verdict:
+    if (pct_dow is not None and pct_naive is not None
+            and _volume_verdict(pct_naive, tier) != verdict):
             out["seasonality_warning"] = (
                 "The naive all-days median disagrees with the same-weekday "
                 "median for this date. Weekend and month-end volumes differ "
@@ -991,8 +990,9 @@ def record_diagnosis(incident_id: str, root_cause_label: str,
     inc = _valid_incident(incident_id)
     try:
         conf = float(confidence)
-    except (TypeError, ValueError):
-        raise SecurityError("confidence must be a number between 0 and 1")
+    except (TypeError, ValueError) as exc:
+        raise SecurityError(
+            "confidence must be a number between 0 and 1") from exc
     if not 0.0 <= conf <= 1.0:
         raise SecurityError("confidence must be between 0 and 1")
     cause_pipeline = (sec.valid_pipeline(root_cause_pipeline)
@@ -1144,8 +1144,8 @@ def execute_approved_action(action_id: int) -> dict:
     """
     try:
         aid = int(action_id)
-    except (TypeError, ValueError):
-        raise SecurityError(f"invalid action_id: {action_id!r}")
+    except (TypeError, ValueError) as exc:
+        raise SecurityError(f"invalid action_id: {action_id!r}") from exc
 
     rows = db.query("SELECT * FROM ops.agent_actions WHERE action_id=%s", (aid,))
     if not rows:

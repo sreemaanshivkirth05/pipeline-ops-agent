@@ -33,9 +33,15 @@ from __future__ import annotations
 
 from typing import Any
 
+from agent.state import (
+    Hypothesis,
+    IncidentState,
+    InvestigationStep,
+    Outcome,
+    TriageDecision,
+    evidence_index,
+)
 from warehouse import db
-from agent.state import (Hypothesis, IncidentState, InvestigationStep,
-                         Outcome, TriageDecision, evidence_index)
 
 # Root cause -> (action_type, risk, reversible, severity)
 REMEDIATION: dict[str, tuple[str, str, bool, str]] = {
@@ -238,7 +244,6 @@ class RulePlanner:
         vol = ev.get("get_volume_baseline", {})
         fresh = ev.get("get_freshness", {})
         qual = ev.get("get_data_quality", {})
-        upstream = ev.get("trace_upstream", {})
 
         injected, details = self._injection(state)
         up_quality = ev.get("get_upstream_data_quality", {})
@@ -423,17 +428,17 @@ class RulePlanner:
         season = ev.get("get_seasonal_context", {})
         expected_mult = float(season.get("max_expected_multiplier", 1.0) or 1.0)
         pct = float(vol.get("pct_of_expected") or 1.0)
-        if verdict in ("spike", "severe_spike") and expected_mult > 1.5:
-            # Within half the announced multiplier counts as consistent:
-            # forecasts are approximate, and demanding an exact match
-            # would make the calendar useless.
-            if pct <= expected_mult * 1.5:
-                names = ", ".join(e["event_name"]
-                                  for e in season.get("events", [])) or "a planned event"
-                return hyp("no_incident", 0.84,
-                           f"volume is {pct} of the usual baseline, which is "
-                           f"consistent with {names} (expected ~{expected_mult}x)",
-                           pipeline=None)
+        # Within half again of the announced multiplier counts as
+        # consistent: forecasts are approximate, and demanding an exact
+        # match would make the calendar useless.
+        if (verdict in ("spike", "severe_spike") and expected_mult > 1.5
+                and pct <= expected_mult * 1.5):
+            names = ", ".join(e["event_name"]
+                              for e in season.get("events", [])) or "a planned event"
+            return hyp("no_incident", 0.84,
+                       f"volume is {pct} of the usual baseline, which is "
+                       f"consistent with {names} (expected ~{expected_mult}x)",
+                       pipeline=None)
 
         vol_src = deepest_with("volume_anomaly")
         vol_pipeline = vol_src["pipeline_name"] if vol_src else None

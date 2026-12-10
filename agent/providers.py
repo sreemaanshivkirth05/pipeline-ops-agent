@@ -38,8 +38,14 @@ import re
 from typing import Any
 
 from agent.rules import ESCALATE_BELOW, RulePlanner
-from agent.state import (Hypothesis, IncidentState, InvestigationStep,
-                         Outcome, TriageDecision, evidence_index)
+from agent.state import (
+    Hypothesis,
+    IncidentState,
+    InvestigationStep,
+    Outcome,
+    TriageDecision,
+    evidence_index,
+)
 from warehouse.failures import ROOT_CAUSES
 
 READ_TOOLS = [
@@ -129,7 +135,7 @@ class LLMPlanner:
     def _ask(self, user: str, fallback: dict) -> dict:
         try:
             out = self._parse(self._complete(SYSTEM, user))
-        except Exception as exc:                       # noqa: BLE001
+        except Exception as exc:
             # A provider outage must not take the incident with it. Fall
             # back to the rule planner's answer and record why.
             return {**fallback, "_provider_error": f"{type(exc).__name__}: {exc}"}

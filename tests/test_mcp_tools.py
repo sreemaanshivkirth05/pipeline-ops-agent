@@ -436,8 +436,8 @@ def test_tool_calls_are_audited():
 
 def test_budget_exhaustion_returns_guidance_not_an_exception():
     """Running out of budget must be actionable, not a crash."""
-    from mcp_server.server import Session, wrap
     import mcp_server.server as S
+    from mcp_server.server import Session, wrap
     original = S.SESSION
     S.SESSION = Session(max_calls=3)
     try:

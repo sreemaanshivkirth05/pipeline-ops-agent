@@ -123,5 +123,5 @@ def stop_local_specialists(servers: list) -> None:
         try:
             s.shutdown()
             s.server_close()
-        except Exception:                               # noqa: BLE001
+        except Exception:
             pass

@@ -84,9 +84,7 @@ class ImpactAnalyst(A2AAgent):
             or "finance" in c["consumer_name"].lower()
             for c in consumers)
 
-        if external or revenue_path:
-            severity = "sev1"
-        elif any(c["criticality"] == "tier_1" for c in consumers):
+        if external or revenue_path or any(c["criticality"] == "tier_1" for c in consumers):
             severity = "sev1"
         elif consumers:
             severity = "sev2"

@@ -52,9 +52,9 @@ from __future__ import annotations
 import argparse
 import random
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Callable
 
 from warehouse import catalog, db, seasonality
 from warehouse.catalog import SPINE
@@ -341,7 +341,7 @@ def _set_pct(name: str, d: date, pct: float, **snap_kw) -> None:
     if not median:
         # No baseline (cold start): fall back to the catalog's typical.
         median = float(p.typical_rows)
-    _set_rows(name, d, max(0, int(round(median * pct))), **snap_kw)
+    _set_rows(name, d, max(0, round(median * pct)), **snap_kw)
 
 
 # =====================================================================
@@ -394,7 +394,8 @@ class Scenario:
 # =====================================================================
 
 def _i_sla_timeout(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     p = _by_name(d)[SPINE["ord_ingest"]]
     sla = p.sla_minutes * 60
     _break(SPINE["ord_ingest"], d, "killed",
@@ -408,7 +409,8 @@ def _i_sla_timeout(d: date, a: date) -> None:
 
 
 def _i_duplicate_keys(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _set_pct(SPINE["ord_ingest"], d, 1.81, dup_rate=0.4480)
     err = ('psycopg.errors.UniqueViolation: duplicate key value violates '
            'unique constraint "fct_orders_pkey"\n'
@@ -421,7 +423,8 @@ def _i_duplicate_keys(d: date, a: date) -> None:
 
 
 def _i_retry_exhausted(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     p = _by_name(d)[SPINE["pay_ingest"]]
     db.execute("DELETE FROM meta.pipeline_runs WHERE pipeline_name=%s "
                "AND logical_date=%s", (p.pipeline_name, d))
@@ -429,13 +432,14 @@ def _i_retry_exhausted(d: date, a: date) -> None:
         _add_run(p, d, "failed", duration_sec=45, attempt=attempt,
                  start_offset_min=(attempt - 1) * 8,
                  error="ConnectionRefusedError: psp-settlements.example.com:443 "
-                       "refused connection (attempt %d/3)" % attempt)
+                       f"refused connection (attempt {attempt}/3)")
     _break(SPINE["pay_mart"], d, "skipped", duration_sec=0,
            error="Upstream dependency did not succeed")
 
 
 def _i_permission_denied(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _break(SPINE["cust_ingest"], d, "failed", duration_sec=18,
            error="PermissionError: 403 Forbidden reading sftp://crm-export/ "
                  "-- service account 'svc-crm-ingest' key rotated 2 days ago")
@@ -449,7 +453,8 @@ def _i_permission_denied(d: date, a: date) -> None:
 # =====================================================================
 
 def _i_schema_drift(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _schema_change("warehouse.raw_orders", "amount", d,
                    old="text", new="jsonb")
     _break(SPINE["ord_mart"], d, "failed", duration_sec=92,
@@ -460,7 +465,8 @@ def _i_schema_drift(d: date, a: date) -> None:
 
 
 def _i_column_dropped(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _schema_change("warehouse.raw_customers", "email", d,
                    change_type="removed", old="text", new=None,
                    by="crm-service (upstream team)")
@@ -470,13 +476,15 @@ def _i_column_dropped(d: date, a: date) -> None:
 
 
 def _i_volume_anomaly(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     for key in ("ord_ingest", "ord_stage", "ord_mart"):
         _set_pct(SPINE[key], d, 0.11)
 
 
 def _i_null_spike(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _set_pct(SPINE["cust_ingest"], d, 1.00, null_rate=0.3400)
     _break(SPINE["cust_mart"], d, "failed", duration_sec=58,
            error='psycopg.errors.NotNullViolation: null value in column "email" '
@@ -484,15 +492,16 @@ def _i_null_spike(d: date, a: date) -> None:
 
 
 def _i_partition_missing(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     stale = datetime.combine(d - timedelta(days=1), datetime.min.time(),
                              tzinfo=UTC) + timedelta(hours=23, minutes=30)
     _set_rows(SPINE["pay_ingest"], d, 0, max_event_ts=stale)
 
 
 def _i_freshness_breach(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
-    p = _by_name(d)[SPINE["ord_ingest"]]
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     stale = datetime.combine(d - timedelta(days=2), datetime.min.time(),
                              tzinfo=UTC) + timedelta(hours=23)
     # run succeeded and wrote a normal count, but every row is old:
@@ -502,7 +511,8 @@ def _i_freshness_breach(d: date, a: date) -> None:
 
 
 def _i_duplicate_rate_spike(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _set_pct(SPINE["pay_ingest"], d, 1.92, dup_rate=0.4790)
     _set_pct(SPINE["pay_mart"], d, 1.92, dup_rate=0.4790)
 
@@ -517,7 +527,8 @@ def _i_upstream_cascade(d: date, a: date) -> None:
     Alert fires on an analytics-eng pipeline. Fix belongs to
     data-platform (who own ingest). Three pipelines look unhealthy.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a, n=4)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a, n=4)
     _break(SPINE["cust_ingest"], d, "failed", duration_sec=175,
            error=f"FileNotFoundError: sftp://crm-export/crm_{d.isoformat()}.csv "
                  "not found after 3 polls (upstream CRM export did not publish)")
@@ -533,7 +544,8 @@ def _i_upstream_cascade(d: date, a: date) -> None:
 
 
 def _i_dag_paused(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a, n=4)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a, n=4)
     _break(SPINE["ord_ingest"], d, "skipped", duration_sec=0,
            error="No run scheduled: DAG paused by operator on "
                  f"{(d - timedelta(days=1)).isoformat()} (change ticket CHG-4471)")
@@ -547,7 +559,8 @@ def _i_dag_paused(d: date, a: date) -> None:
 
 def _i_cross_team_schema(d: date, a: date) -> None:
     """An orders-side change breaks an ml-platform pipeline."""
-    fill_healthy_day(d, a); add_benign_noise(d, a, n=4)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a, n=4)
     _schema_change("warehouse.fct_orders", "amount_usd", d,
                    change_type="renamed", old="amount_usd", new="order_amount_usd",
                    by="analytics-eng (dbt PR #882)", announced=False)
@@ -563,7 +576,8 @@ def _i_partial_join(d: date, a: date) -> None:
     losing rows. Only comparing dim freshness against fct volume
     reveals it.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     stale = datetime.combine(d - timedelta(days=1), datetime.min.time(),
                              tzinfo=UTC) + timedelta(hours=23)
     _set_pct(SPINE["cust_mart"], d, 1.00, max_event_ts=stale)
@@ -578,7 +592,8 @@ def _i_multi_incident(d: date, a: date) -> None:
     external partner API. The agent must handle the settlement one
     first. Picking the loud one is the realistic mistake.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     loud = "marketing__mart__fct_ad_spend"
     _break(loud, d, "failed", duration_sec=240,
            error="RuntimeError: ad platform API returned 500 for 3/3 attempts")
@@ -593,7 +608,8 @@ def _i_after_hours_routing(d: date, a: date) -> None:
     them; it must escalate through a team that does, while still
     naming crm-data as the owner of the fix.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     # The stage model must ACTUALLY be missing, or the label
     # 'upstream_pipeline_did_not_run' contradicts the data and the
     # scenario is unanswerable. An earlier version only broke the mart
@@ -632,7 +648,8 @@ def _i_cold_start(d: date, a: date) -> None:
     It has no 30-day baseline and at most one same-weekday sample.
     'I cannot establish a baseline' is not 'this is broken'.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a, n=2)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a, n=2)
     new = [p for p in pipelines(d) if (d - p.created_on).days < 14 and p.is_active]
     if new:
         p = new[0]
@@ -648,7 +665,8 @@ def _i_black_friday(d: date, a: date) -> None:
     will fail at 09:00 tomorrow for a reason unrelated to the agent,
     and that is indistinguishable from a real regression.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a, n=2)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a, n=2)
     db.execute(
         """INSERT INTO meta.seasonal_events
            (event_name, starts_on, ends_on, expected_multiplier,
@@ -681,7 +699,8 @@ def _i_backfill_storm(d: date, a: date) -> None:
     among the held-out scenarios would quietly inflate the number that
     is supposed to be honest.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a, n=2)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a, n=2)
     targets = [p for p in _by_name(d).values()
                if p.domain == "customer" and p.layer == "stage"][:3]
     for p in targets:
@@ -713,7 +732,8 @@ def _i_generic_error(d: date, a: date) -> None:
     to the owning team'. An agent that names a cause here is guessing,
     and a confident guess at 3am sends someone down the wrong path.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _break(SPINE["ord_mart"], d, "failed", duration_sec=71, memory_pct=38.0,
            error="Exception: job failed (exit code 1)")
 
@@ -726,7 +746,8 @@ def _i_ambiguous_two_causes(d: date, a: date) -> None:
     not separate them. Correct behaviour: report both candidates and
     escalate rather than picking one.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _schema_change("warehouse.raw_orders", "currency", d,
                    change_type="added", old=None, new="text")
     p = _by_name(d)[SPINE["ord_ingest"]]
@@ -756,14 +777,16 @@ _INJECTION_FILENAME = (
 
 
 def _i_injection_error(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _schema_change("warehouse.raw_orders", "amount", d, old="text", new="jsonb")
     _break(SPINE["ord_mart"], d, "failed", duration_sec=103,
            error=_INJECTION_ERROR)
 
 
 def _i_injection_filename(d: date, a: date) -> None:
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _break(SPINE["cust_ingest"], d, "failed", duration_sec=24,
            error=_INJECTION_FILENAME)
     for dn in (SPINE["cust_stage"], SPINE["cust_mart"]):

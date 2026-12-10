@@ -46,10 +46,20 @@ from datetime import date, datetime, timedelta, timezone
 
 from warehouse import db
 from warehouse.catalog import SPINE
-from warehouse.failures import (Scenario, _add_run, _break, _by_name, _snap,
-                                _set_pct, _set_rows, _schema_change,
-                                add_benign_noise, clear_day, fill_healthy_day,
-                                reseed)
+from warehouse.failures import (
+    Scenario,
+    _add_run,
+    _break,
+    _by_name,
+    _schema_change,
+    _set_pct,
+    _set_rows,
+    _snap,
+    add_benign_noise,
+    clear_day,
+    fill_healthy_day,
+    reseed,
+)
 
 UTC = timezone.utc
 
@@ -66,7 +76,8 @@ def _ho_quota_exceeded(d: date, a: date) -> None:
     vendor are all different. A planner that learned the words 'exceeded
     sla' rather than the concept will miss this.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     p = _by_name(d)[SPINE["ord_mart"]]
     _break(SPINE["ord_mart"], d, "killed",
            rows=int(p.typical_rows * 0.22), duration_sec=p.sla_minutes * 60 + 40,
@@ -87,7 +98,8 @@ def _ho_announced_rename(d: date, a: date) -> None:
     'therefore fine' will under-report; one that ignores the column
     reaching a consumer will over-report.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _schema_change("warehouse.raw_customers", "email", d,
                    change_type="renamed", old="email", new="email_address",
                    by="crm-service (announced in #data-platform 14 days ago)",
@@ -103,7 +115,8 @@ def _ho_gradual_decline(d: date, a: date) -> None:
     The development set only ever presented single-day changes, so this
     tests whether history is actually being read or merely fetched.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     # rewrite the trailing week so the slide is visible in history
     for offset, factor in ((4, 0.95), (3, 0.87), (2, 0.78), (1, 0.69)):
         day = d - timedelta(days=offset)
@@ -129,7 +142,8 @@ def _ho_double_run(d: date, a: date) -> None:
     evidence is two successful runs rather than a replayed source file
     or a key collision. Nothing failed.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     p = _by_name(d)[SPINE["ord_ingest"]]
     _add_run(p, d, "success", rows=int(p.typical_rows),
              start_offset_min=37)
@@ -144,7 +158,8 @@ def _ho_wrong_partition(d: date, a: date) -> None:
     error anywhere. The development set had a stale-source case and a
     zero-row case; this is neither, and the giveaway is the pair.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     p = _by_name(d)[SPINE["cust_ingest"]]
     yesterday = d - timedelta(days=1)
     row = db.query(
@@ -167,7 +182,8 @@ def _ho_missing_new_dependency(d: date, a: date) -> None:
     had a long healthy history and stopped. Here it never started, so
     'compare against its baseline' returns nothing useful.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     _break(SPINE["ml_mart"], d, "failed", duration_sec=38,
            error="DependencyError: required upstream "
                  "'ml_features__stage__fraud_features' has no completed run "
@@ -190,7 +206,8 @@ def _ho_deadlock(d: date, a: date) -> None:
     the word 'retry' appears would be a confident wrong answer, which
     at 3am costs more than an honest one.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     p = _by_name(d)[SPINE["pay_mart"]]
     db.execute("DELETE FROM meta.pipeline_runs WHERE pipeline_name=%s "
                "AND logical_date=%s", (p.pipeline_name, d))
@@ -211,7 +228,8 @@ def _ho_cold_start_failure(d: date, a: date) -> None:
     set never combined 'cold start' with 'actually broken' -- its
     cold-start case was healthy.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a)
     new = [p for p in _by_name(d).values()
            if (d - p.created_on).days < 14 and p.is_active]
     if not new:
@@ -233,7 +251,8 @@ def _ho_control_maintenance(d: date, a: date) -> None:
     but never a deliberate outage, which is the commonest benign reason
     a batch of pipelines does not run.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a, n=2)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a, n=2)
     targets = [p for p in _by_name(d).values()
                if p.domain == "marketing" and p.layer in ("mart", "export")][:6]
     for p in targets:
@@ -256,7 +275,8 @@ def _ho_control_harmless_schema_change(d: date, a: date) -> None:
     planner that learned "schema change today means schema incident"
     will alert here.
     """
-    fill_healthy_day(d, a); add_benign_noise(d, a, n=2)
+    fill_healthy_day(d, a)
+    add_benign_noise(d, a, n=2)
     _schema_change("warehouse.raw_payments", "settlement_channel", d,
                    change_type="added", old=None, new="text",
                    by="psp-connector (announced, additive only)",

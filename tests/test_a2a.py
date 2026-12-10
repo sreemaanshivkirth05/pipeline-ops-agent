@@ -33,9 +33,15 @@ import pytest
 
 from a2a import protocol as P
 from a2a import registry
-from a2a.card import AgentCard, Skill, sign, signed, verify
-from a2a.client import (ALLOWED_FIELDS, FORBIDDEN_FIELDS, A2AClient, A2AError,
-                        RemoteAgent, delegate_safely)
+from a2a.card import AgentCard, Skill, signed, verify
+from a2a.client import (
+    ALLOWED_FIELDS,
+    FORBIDDEN_FIELDS,
+    A2AClient,
+    A2AError,
+    RemoteAgent,
+    delegate_safely,
+)
 from a2a.server import A2AAgent
 from a2a.specialists.impact_analyst import ImpactAnalyst
 from a2a.specialists.schema_analyst import SchemaAnalyst
@@ -353,7 +359,7 @@ def test_incident_completes_when_specialists_are_down():
 # =====================================================================
 
 def test_task_lifecycle_states_are_terminal_where_expected():
-    assert P.TERMINAL == {"completed", "failed", "canceled"}
+    assert {"completed", "failed", "canceled"} == P.TERMINAL
 
 
 def test_rpc_rejects_a_non_jsonrpc_body(live):

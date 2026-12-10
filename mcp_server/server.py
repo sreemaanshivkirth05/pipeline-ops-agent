@@ -30,14 +30,22 @@ from __future__ import annotations
 import argparse
 import inspect
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
 from mcp_server import tools as T
-from mcp_server.security import (ApprovalRequired, BudgetExceeded, READ,
-                                 PROPOSE, EXECUTE, SecurityError, ToolBudget,
-                                 log_call)
+from mcp_server.security import (
+    EXECUTE,
+    PROPOSE,
+    READ,
+    ApprovalRequired,
+    BudgetExceeded,
+    SecurityError,
+    ToolBudget,
+    log_call,
+)
 
 SERVER_NAME = "pipeline-ops"
 SERVER_VERSION = "0.3.0"
@@ -162,7 +170,7 @@ def wrap(fn: Callable, tier: str) -> Callable:
                 "guidance": "A human must approve this action. You cannot "
                             "approve it yourself and retrying will not help.",
             }
-        except Exception as exc:                      # noqa: BLE001
+        except Exception as exc:
             ms = int((time.perf_counter() - started) * 1000)
             log_call(incident, fn.__name__, kwargs, ms, ok=False,
                      error=f"{type(exc).__name__}: {exc}")

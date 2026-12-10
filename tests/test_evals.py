@@ -14,12 +14,7 @@ and the generalisation gap is unmeasurable.
 
 from __future__ import annotations
 
-from datetime import date
-
-import pytest
-
-from evals.harness import (DEV_SET, HELD_OUT, RunResult, run_scenario,
-                           run_split, score)
+from evals.harness import DEV_SET, HELD_OUT, RunResult, run_scenario, run_split, score
 from evals.run import GATES, check_gates
 from warehouse import failures, holdout
 

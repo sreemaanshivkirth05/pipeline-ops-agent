@@ -44,6 +44,7 @@ there is no edge from decide to execute. Approval is structural.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 from typing import Any
@@ -53,7 +54,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from agent.providers import get_planner
-from agent.state import IncidentState, evidence_index, new_state
+from agent.state import IncidentState, evidence_index
 from mcp_server import tools as T
 from mcp_server.security import SecurityError, log_call
 from warehouse import db
@@ -90,7 +91,7 @@ def _audited(fn, tool: str, incident_id: str | None,
         err = str(exc)
     except TypeError as exc:
         err = f"bad arguments: {exc}"
-    except Exception as exc:                            # noqa: BLE001
+    except Exception as exc:
         err = f"{type(exc).__name__}: {exc}"
     ms = int((time.perf_counter() - started) * 1000)
 
@@ -101,11 +102,11 @@ def _audited(fn, tool: str, incident_id: str | None,
             if isinstance(result.get(k), list):
                 rows = len(result[k])
                 break
-    try:
+    # Audit failure must not abort an incident: the diagnosis matters
+    # more than the bookkeeping, and a missing log line is recoverable.
+    with contextlib.suppress(Exception):
         log_call(incident_id, tool, args, ms, result_rows=rows,
                  ok=err is None, error=err)
-    except Exception:                                   # noqa: BLE001
-        pass
     return result, ms, err
 
 

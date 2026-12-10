@@ -62,8 +62,8 @@ def run(scenario: str = "upstream_cascade") -> int:
     # ---- 2. find the origin -----------------------------------------
     up = T.trace_upstream(top["pipeline_name"], d.isoformat())
     if up["unhealthy_ancestors"]:
-        origin = [a for a in up["unhealthy_ancestors"]
-                  if a["depth"] == up["deepest_unhealthy_depth"]][0]
+        origin = next(a for a in up["unhealthy_ancestors"]
+                      if a["depth"] == up["deepest_unhealthy_depth"])
         origin_name, origin_team = origin["pipeline_name"], origin["owner_team"]
         print(f"\nDIAGNOSE   top candidate is a victim; origin is "
               f"{origin_name} at depth {origin['depth']}")

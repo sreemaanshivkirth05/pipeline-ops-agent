@@ -53,7 +53,6 @@ from typing import Any
 
 from warehouse import db
 
-
 # =====================================================================
 #  Errors
 # =====================================================================
@@ -127,8 +126,8 @@ def valid_date(value: str | date | None) -> date:
         return value
     try:
         return date.fromisoformat(value)
-    except (TypeError, ValueError):
-        raise SecurityError(f"malformed date: {value!r}")
+    except (TypeError, ValueError) as exc:
+        raise SecurityError(f"malformed date: {value!r}") from exc
 
 
 def valid_days(value: Any, *, lo: int = 1, hi: int = 120) -> int:
@@ -139,8 +138,8 @@ def valid_days(value: Any, *, lo: int = 1, hi: int = 120) -> int:
     """
     try:
         n = int(value)
-    except (TypeError, ValueError):
-        raise SecurityError(f"malformed day count: {value!r}")
+    except (TypeError, ValueError) as exc:
+        raise SecurityError(f"malformed day count: {value!r}") from exc
     if not lo <= n <= hi:
         raise SecurityError(f"day count {n} outside allowed range {lo}..{hi}")
     return n

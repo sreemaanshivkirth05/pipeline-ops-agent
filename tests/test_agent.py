@@ -35,8 +35,12 @@ from datetime import date, timedelta
 import pytest
 
 from agent import rules
-from agent.graph import (INVESTIGATION_TOOLS, MAX_INVESTIGATION_STEPS,
-                         build_graph, node_execute)
+from agent.graph import (
+    INVESTIGATION_TOOLS,
+    MAX_INVESTIGATION_STEPS,
+    build_graph,
+    node_execute,
+)
 from agent.providers import available, get_planner
 from agent.state import new_state
 from mcp_server import tools as T

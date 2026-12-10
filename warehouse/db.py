@@ -9,8 +9,9 @@ that keeps credentials out of your code and out of your git history.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
@@ -57,25 +58,22 @@ def query(sql: str, params: tuple[Any, ...] | dict[str, Any] | None = None) -> l
     reason an agent cannot talk us into SQL injection by writing a
     clever pipeline name.
     """
-    with connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(sql, params)
-            if cur.description is None:
-                return []
-            return cur.fetchall()
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(sql, params)
+        if cur.description is None:
+            return []
+        return cur.fetchall()
 
 
 def execute(sql: str, params: tuple[Any, ...] | dict[str, Any] | None = None) -> int:
     """Run a write statement and return the number of affected rows."""
-    with connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(sql, params)
-            return cur.rowcount
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(sql, params)
+        return cur.rowcount
 
 
 def executemany(sql: str, rows: list[tuple]) -> int:
     """Bulk insert helper for the seeder."""
-    with connect() as conn:
-        with conn.cursor() as cur:
-            cur.executemany(sql, rows)
-            return cur.rowcount
+    with connect() as conn, conn.cursor() as cur:
+        cur.executemany(sql, rows)
+        return cur.rowcount

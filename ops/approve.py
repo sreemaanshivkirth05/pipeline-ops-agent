@@ -24,8 +24,8 @@ import argparse
 import json
 import textwrap
 
-from warehouse import db
 from mcp_server import security as sec
+from warehouse import db
 
 BAR = "-" * 74
 
@@ -120,7 +120,7 @@ def decide(action_id: int, username: str, approve: bool,
     try:
         db.query("SELECT ops.record_action_event(%s,%s,%s,%s,'{}'::jsonb)",
                  (action_id, status, username, note))
-    except Exception as exc:                          # noqa: BLE001
+    except Exception as exc:
         print(f"REFUSED by database: {exc}")
         return 2
     if not approve:

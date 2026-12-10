@@ -112,7 +112,7 @@ def daily_rows(typical_rows: int, d: date, *, anchor: date, rng: random.Random) 
     """
     noise = rng.uniform(0.94, 1.06)
     value = typical_rows * seasonal_factor(d, anchor=anchor) * noise
-    return max(0, int(round(value)))
+    return max(0, round(value))
 
 
 def is_seasonally_unusual(d: date) -> bool:
@@ -127,6 +127,4 @@ def is_seasonally_unusual(d: date) -> bool:
     last_day = (d.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
     if (last_day - d).days <= 1 or d.day == 1:
         return True
-    if black_friday(d.year) <= d <= black_friday(d.year) + timedelta(days=6):
-        return True
-    return False
+    return black_friday(d.year) <= d <= black_friday(d.year) + timedelta(days=6)
