@@ -21,3 +21,6 @@ pgdata/
 # Eval artifacts
 eval_results/
 .langsmith/
+
+# Generated dashboard (regenerate with: python -m ops.dashboard)
+dashboard.html
