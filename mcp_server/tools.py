@@ -263,8 +263,45 @@ def get_platform_health(logical_date: str | None = None) -> dict:
         "SELECT status, count(*) c FROM meta.v_latest_runs "
         "WHERE logical_date=%s GROUP BY status", (d,))}
 
+    # Distinguish "nothing ran" from "we have no data for this date".
+    #
+    # Asked about a date before the metadata retention window, every
+    # active pipeline looks like it failed to run, and the honest
+    # reading of that is 120 simultaneous outages. It is not: the runs
+    # were simply never retained. Without this check the agent escalates
+    # a catastrophe every time someone asks about last year.
+    #
+    # Inside the window the same signal is real and must still escalate,
+    # so the two cases are reported separately rather than merged.
+    span = db.query(
+        "SELECT min(logical_date) lo, max(logical_date) hi "
+        "FROM meta.pipeline_runs")[0]
+    outside = bool(span["lo"] and d < span["lo"])
+    coverage = {
+        "earliest_logical_date": span["lo"].isoformat() if span["lo"] else None,
+        "latest_logical_date": span["hi"].isoformat() if span["hi"] else None,
+        "date_outside_retention": outside,
+        "runs_recorded_for_date": sum(totals.values()),
+    }
+    if outside:
+        return {
+            "logical_date": d.isoformat(),
+            "pipelines_total": len(meta_rows),
+            "runs_by_final_status": totals,
+            "candidates_found": 0,
+            "candidates": [],
+            "data_coverage": coverage,
+            "note": (
+                f"No run metadata is retained for {d.isoformat()}; the "
+                f"earliest recorded date is {coverage['earliest_logical_date']}. "
+                "The absence of runs here reflects retention, not an outage. "
+                "There is nothing to diagnose for this date."
+            ),
+        }
+
     return {
         "logical_date": d.isoformat(),
+        "data_coverage": coverage,
         "pipelines_total": len(meta_rows),
         "runs_by_final_status": totals,
         "candidates_found": len(ranked),
@@ -1039,22 +1076,37 @@ def propose_action(incident_id: str, action_type: str, action_payload: dict,
 
     key = sec.args_fingerprint({"i": inc, "a": action_type,
                                 "p": payload, "t": target})
-    existing = db.query(
-        "SELECT action_id, approval_status FROM ops.agent_actions "
-        "WHERE idempotency_key=%s", (key,))
-    if existing:
-        return {"action_id": existing[0]["action_id"],
-                "approval_status": existing[0]["approval_status"],
-                "deduplicated": True,
-                "note": "Identical action already proposed for this incident."}
 
+    # Atomic insert-or-nothing rather than SELECT-then-INSERT.
+    #
+    # The previous version checked for an existing key and then
+    # inserted, which is a check-then-act race: two callers both saw
+    # "not found", both inserted, and the second died on the unique
+    # constraint. That is precisely the situation idempotency exists to
+    # survive, so failing there made the mechanism worse than useless.
+    # ON CONFLICT DO NOTHING pushes the decision into the database,
+    # where the constraint already is.
     row = db.query(
         """INSERT INTO ops.agent_actions
            (incident_id, idempotency_key, action_type, action_payload,
             target_pipeline, risk_level, is_reversible, rationale)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING action_id""",
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT (idempotency_key) DO NOTHING
+           RETURNING action_id""",
         (inc, key, action_type, json.dumps(payload), target, risk_level,
          bool(is_reversible), rationale[:2000]))
+
+    if not row:
+        # Someone else won the race. Return their action, not an error:
+        # from the caller's point of view the proposal exists, which is
+        # exactly what it asked for.
+        existing = db.query(
+            "SELECT action_id, approval_status FROM ops.agent_actions "
+            "WHERE idempotency_key=%s", (key,))[0]
+        return {"action_id": existing["action_id"],
+                "approval_status": existing["approval_status"],
+                "deduplicated": True,
+                "note": "Identical action already proposed for this incident."}
     # Open the lifecycle with an event, so the action's whole history
     # lives in one append-only place rather than starting implicitly.
     db.query("SELECT ops.record_action_event(%s,'proposed',%s,%s,%s)",
