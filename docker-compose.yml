@@ -1,0 +1,72 @@
+# Local stack: database, the two A2A specialists, and a runner.
+#
+# The specialists are separate SERVICES rather than threads in the
+# orchestrator, because that is what they are in reality -- owned by
+# other teams, deployed independently, reachable only over the network.
+# Running them in-process would quietly remove the boundary the whole
+# A2A layer exists to cross.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: pipeline_ops
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Other services wait on this rather than sleeping: a fixed sleep
+      # is either slow or flaky, and usually both.
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pipeline_ops"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: &db_env
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGDATABASE: pipeline_ops
+    command: sh -c "python -m warehouse.migrate && python -m warehouse.seed"
+
+  schema-analyst:
+    build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *db_env
+      A2A_SECRET: ${A2A_SECRET:-dev-only-shared-secret-change-me}
+      A2A_TOKEN: ${A2A_TOKEN:-dev-only-bearer-token-change-me}
+    command: python -m a2a.run_specialists --host 0.0.0.0 --schema-port 8801 --impact-port 8802
+    ports:
+      - "8801:8801"
+      - "8802:8802"
+
+  agent:
+    build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *db_env
+      PLANNER: ${PLANNER:-rules}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      A2A_SECRET: ${A2A_SECRET:-dev-only-shared-secret-change-me}
+      A2A_TOKEN: ${A2A_TOKEN:-dev-only-bearer-token-change-me}
+      A2A_SCHEMA_ANALYST_URL: http://schema-analyst:8801/
+      A2A_IMPACT_ANALYST_URL: http://schema-analyst:8802/
+    command: python -m evals.run --gate
+
+volumes:
+  pgdata:
