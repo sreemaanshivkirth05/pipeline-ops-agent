@@ -38,9 +38,10 @@ from __future__ import annotations
 import statistics
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Any, Callable
+from typing import Any
 
 from agent.graph import build_graph
 from agent.state import new_state
@@ -167,7 +168,7 @@ def run_scenario(split: str, sid: str, repeat: int = 0,
         state = graph.invoke(
             new_state(d.isoformat(), sid),
             {"configurable": {"thread_id": uuid.uuid4().hex[:12]}})
-    except Exception as exc:                            # noqa: BLE001
+    except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     elapsed = time.perf_counter() - started
 
