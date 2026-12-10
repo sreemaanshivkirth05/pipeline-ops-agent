@@ -1,0 +1,54 @@
+[project]
+name = "pipeline-ops-agent"
+version = "0.7.0"
+description = "An AI agent that triages and diagnoses data pipeline failures across a 120-pipeline estate"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+exclude = ["eval_results", ".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RUF"]
+ignore = [
+    "E501",    # line length is handled by the formatter
+    "B008",    # function calls in argument defaults are fine for CLIs
+    "RUF012",  # mutable class attrs: dataclass defaults are explicit here
+    "N818",    # exception names are deliberate (SecurityError, not SecurityException)
+    # dict(a=1) over {"a": 1} in the catalog and consumer definitions.
+    # Those are long records of named fields and keyword form reads as a
+    # table; braces and quotes turn them into noise.
+    "C408",
+    # `from a2a import protocol as P`, `from mcp_server import tools as T`.
+    # Single-capital aliases for a module used on nearly every line of a
+    # file are conventional and far more readable than the alternative.
+    "N812",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests deliberately reach into private helpers to assert on internals.
+"tests/*" = ["SLF001", "N802", "E702"]
+# Scenario modules import a wide helper surface on purpose, and a few
+# setup lines pair two calls with a semicolon so the interesting part of
+# an injector stays visible on one screen.
+"warehouse/holdout.py" = ["F401", "E702"]
+"warehouse/failures.py" = ["E702"]
+"ops/approve.py" = ["E702"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "slow: tests that run a full eval split",
+]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+# Deliberately not strict. This codebase is honest about where types
+# are loose (tool results are JSON-shaped dicts by design, because that
+# is what crosses the MCP boundary). Turning on strict mode here would
+# produce hundreds of Any-related errors that say nothing useful.
+warn_unused_ignores = true
+warn_redundant_casts = true
