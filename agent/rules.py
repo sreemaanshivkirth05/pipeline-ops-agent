@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from warehouse import db
 from agent.state import (Hypothesis, IncidentState, InvestigationStep,
                          Outcome, TriageDecision, evidence_index)
 
@@ -91,12 +92,24 @@ class RulePlanner:
                        "below the noise floor")
 
         # Signals the platform already explains are not incidents.
-        benign = [s.get("likely_benign") for s in top["signals"]
-                  if s.get("likely_benign")]
-        if benign and len(pool) == 1:
+        #
+        # Previously this only applied when there was exactly ONE
+        # candidate, which was an arbitrary threshold fitted to a
+        # development case that happened to have one backfill. Three
+        # concurrent backfills are three explained anomalies, not
+        # evidence of something systemic. What matters is whether
+        # EVERY candidate is accounted for.
+        def explained(c: dict) -> str | None:
+            for sig in c["signals"]:
+                if sig.get("likely_benign"):
+                    return sig["likely_benign"]
+            return None
+
+        reasons = [explained(c) for c in pool]
+        if all(reasons):
             return TriageDecision(
                 action="no_incident", pipeline_name=None, severity="none",
-                reason=f"only candidate is explained: {benign[0]}")
+                reason=f"all {len(pool)} candidate(s) explained: {reasons[0]}")
 
         tier = top.get("sla_tier", "tier_3")
         severity = {"tier_1": "sev1", "tier_2": "sev2"}.get(tier, "sev3")
@@ -237,6 +250,39 @@ class RulePlanner:
         severe_vol = verdict in ("severe_drop", "severe_spike")
         any_vol = verdict in ("drop", "spike", "severe_drop", "severe_spike")
 
+        def deepest_with(issue: str) -> dict | None:
+            """Upstream findings are ordered by depth; the deepest
+            ancestor with an issue is the cause, the ones nearer are
+            its victims."""
+            matches = [f for f in up_findings if issue in f["issues"]]
+            return max(matches, key=lambda f: f["depth_above"]) if matches else None
+
+        def producer_of(table: str | None) -> str | None:
+            """Which pipeline writes this table?
+
+            The heart of correct attribution. A schema change on
+            raw_orders is caused by whatever produces raw_orders, not by
+            the mart three layers down that happened to fail on it. The
+            pipeline that raises the exception is almost never the one
+            that needs fixing.
+            """
+            if not table:
+                return None
+            rows = db.query(
+                "SELECT pipeline_name FROM meta.pipeline_definitions "
+                "WHERE target_table=%s ORDER BY layer LIMIT 1", (table,))
+            return rows[0]["pipeline_name"] if rows else None
+
+        def change_producer(changes: list[dict]) -> str | None:
+            """The pipeline behind the schema change we are blaming."""
+            for c in changes:
+                if c.get("produced_by"):
+                    return c["produced_by"]
+                found = producer_of(c.get("table"))
+                if found:
+                    return found
+            return None
+
         def hyp(cause: str, conf: float, why: str,
                 pipeline: str | None = None) -> Hypothesis:
             return Hypothesis(
@@ -279,8 +325,12 @@ class RulePlanner:
             return hyp("resource_exhaustion_timeout", 0.93,
                        "run exceeded its SLA and was killed")
         if "uniqueviolation" in low or "duplicate key" in low:
+            dup_src = deepest_with("duplicate_spike")
             return hyp("duplicate_primary_key", 0.90,
-                       "primary key collision on insert")
+                       "primary key collision on insert"
+                       + (f"; duplicates originate in {dup_src['table']}"
+                          if dup_src else ""),
+                       pipeline=dup_src["pipeline_name"] if dup_src else None)
         if ("connectionrefused" in low or "connectionreset" in low) and \
                 status.get("total_attempts", 1) >= 3:
             return hyp("transient_connection_failure", 0.88,
@@ -297,13 +347,15 @@ class RulePlanner:
             kinds = {c["change_type"] for c in changes_today}
             if ("cannotcoerce" in low or "cast" in low) and "type_changed" in kinds:
                 return hyp("upstream_schema_change", 0.93,
-                           "a column type changed today and the cast now fails")
+                           "a column type changed today and the cast now fails",
+                           pipeline=change_producer(changes_today))
             if "undefinedcolumn" in low or "does not exist" in low:
                 cause = ("upstream_column_dropped"
                          if kinds & {"removed", "renamed"}
                          else "upstream_schema_change")
                 return hyp(cause, 0.89,
-                           "a column referenced downstream was removed or renamed")
+                           "a column referenced downstream was removed or renamed",
+                           pipeline=change_producer(changes_today))
             # A schema change landed today on the table this pipeline
             # reads, and the pipeline failed. The error text may be
             # uninformative -- generic wrappers, or text an attacker
@@ -315,15 +367,10 @@ class RulePlanner:
                 return hyp("upstream_schema_change", 0.74,
                            "a schema change landed today on the table this "
                            "pipeline reads and the run failed; the error text "
-                           "matches no other known signature")
+                           "matches no other known signature",
+                           pipeline=change_producer(changes_today))
 
         # ---- quality, locally and upstream --------------------------
-        # Upstream findings are ordered by depth; the deepest ancestor
-        # with an issue is the cause, the ones below it are victims.
-        def deepest_with(issue: str) -> dict | None:
-            matches = [f for f in up_findings if issue in f["issues"]]
-            return max(matches, key=lambda f: f["depth_above"]) if matches else None
-
         if qual.get("null_spike"):
             return hyp("source_data_quality_null_spike", 0.88,
                        "null rate on a required column spiked")
@@ -347,8 +394,10 @@ class RulePlanner:
 
         # ---- freshness vs volume ------------------------------------
         if fresh.get("breached") and not any_vol:
+            stale_src = deepest_with("stale_data")
             return hyp("freshness_sla_breach", 0.85,
-                       "row count is normal but the newest event is stale")
+                       "row count is normal but the newest event is stale",
+                       pipeline=stale_src["pipeline_name"] if stale_src else None)
         if vol.get("row_count") == 0 and status.get("final_status") == "success":
             return hyp("source_partition_not_delivered", 0.88,
                        "the run succeeded with zero rows")
@@ -386,14 +435,18 @@ class RulePlanner:
                            f"consistent with {names} (expected ~{expected_mult}x)",
                            pipeline=None)
 
+        vol_src = deepest_with("volume_anomaly")
+        vol_pipeline = vol_src["pipeline_name"] if vol_src else None
         if severe_vol:
             return hyp("source_volume_anomaly", 0.86,
                        f"volume is {vol.get('pct_of_expected')} of the "
-                       "same-weekday median")
+                       "same-weekday median",
+                       pipeline=vol_pipeline)
         if any_vol:
             return hyp("source_volume_anomaly", 0.68,
                        f"volume is outside the tier band at "
-                       f"{vol.get('pct_of_expected')}")
+                       f"{vol.get('pct_of_expected')}",
+                       pipeline=vol_pipeline)
 
         # ---- nothing matched ----------------------------------------
         # The honest answer. A rule engine with no matching rule knows
