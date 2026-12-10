@@ -1,0 +1,88 @@
+name: CI
+
+# Every push and PR runs lint, the test suite, and the eval gate.
+#
+# The eval gate is the unusual part and the reason this file matters.
+# Tests prove the code does what it was written to do; the eval gate
+# proves the AGENT still behaves acceptably. An agent can pass every
+# unit test while quietly regressing from 80% to 55% on held-out
+# scenarios, or starting to open incidents on healthy days. Without a
+# scored gate, nobody notices until production does.
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: pipeline_ops
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGDATABASE: pipeline_ops
+      # No API key in CI. The rule planner is the baseline and runs
+      # everywhere, which is one reason it exists: the eval gate cannot
+      # depend on a secret, or PRs from forks would skip it silently.
+      PLANNER: rules
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          pip install ruff
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Migrate and seed
+        run: |
+          python -m warehouse.migrate
+          python -m warehouse.seed
+
+      - name: Tests
+        run: python -m pytest tests/ -q
+
+      # Three repeats, not one. Running evals once hides exactly the
+      # bugs that matter most: order-dependent fixtures and unstable
+      # ranking. Both were found this way during development.
+      - name: Eval gate
+        run: python -m evals.run --repeats 3 --gate
+
+      - name: Upload eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: eval_results/
+          retention-days: 30
