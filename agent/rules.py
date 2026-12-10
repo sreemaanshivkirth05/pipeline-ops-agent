@@ -77,6 +77,17 @@ class RulePlanner:
     # -----------------------------------------------------------------
 
     def triage(self, health: dict) -> TriageDecision:
+        # A date with no retained metadata has nothing to diagnose. The
+        # server reports this separately from "nothing is wrong today"
+        # because the two look identical in the candidate list and mean
+        # completely different things.
+        coverage = health.get("data_coverage") or {}
+        if coverage.get("date_outside_retention"):
+            return TriageDecision(
+                action="no_incident", pipeline_name=None, severity="none",
+                reason=("no run metadata retained for this date; earliest "
+                        f"recorded is {coverage.get('earliest_logical_date')}"))
+
         candidates = health.get("candidates") or []
         if not candidates:
             return TriageDecision(action="no_incident", pipeline_name=None,
