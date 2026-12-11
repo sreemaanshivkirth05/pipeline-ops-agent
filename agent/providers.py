@@ -58,16 +58,43 @@ from agent.state import (
     TriageDecision,
     evidence_index,
 )
+from mcp_server import security as sec
 from warehouse.failures import ROOT_CAUSES
 
-READ_TOOLS = [
-    "get_pipeline_status", "get_run_history", "get_volume_baseline",
-    "get_data_quality", "get_freshness", "get_schema_changes",
-    "get_upstream_schema_changes", "get_upstream_data_quality",
-    "get_pipeline_definition", "trace_upstream", "trace_downstream",
-    "get_affected_consumers", "get_column_lineage", "get_on_call",
-    "get_seasonal_context",
-]
+# Identify the client. urllib sends "Python-urllib/3.x" by default, and
+# providers behind Cloudflare reject that signature outright -- Groq
+# answers HTTP 403 with Cloudflare error 1010, which looks like an
+# authentication failure and is not one. A real User-Agent is also
+# simply good manners when calling someone else's API.
+USER_AGENT = "pipeline-ops-agent/0.7 (+https://github.com/sreemaanshivkirth05/pipeline-ops-agent)"
+
+# Name AND parameters. Listing bare tool names invites the model to
+# guess argument names, and a live run did exactly that: it called
+# get_run_history(pipeline=...) when the parameter is pipeline_name,
+# the call failed, and the model abandoned the investigation after two
+# steps. Showing the signature costs a few dozen tokens and removes
+# a whole class of failure.
+READ_TOOL_SIGNATURES = {
+    "get_platform_health": "(logical_date: str)",
+    "get_pipeline_status": "(pipeline_name: str, logical_date: str)",
+    "get_run_history": "(pipeline_name: str, days: int)",
+    "get_volume_baseline": "(table_name: str, logical_date: str, days: int)",
+    "get_data_quality": "(table_name: str, logical_date: str)",
+    "get_freshness": "(pipeline_name: str, logical_date: str)",
+    "get_schema_changes": "(table_name: str, days: int)",
+    "get_upstream_schema_changes": "(pipeline_name: str, days: int)",
+    "get_upstream_data_quality": "(pipeline_name: str, logical_date: str)",
+    "get_pipeline_definition": "(pipeline_name: str)",
+    "trace_upstream": "(pipeline_name: str, logical_date: str)",
+    "trace_downstream": "(pipeline_name: str)",
+    "get_affected_consumers": "(pipeline_name: str)",
+    "get_column_lineage": "(table_name: str, column_name: str)",
+    "get_on_call": "(team_name: str)",
+    "get_seasonal_context": "(logical_date: str)",
+}
+READ_TOOLS = sorted(READ_TOOL_SIGNATURES)
+TOOL_HELP = "\n".join(f"  {n}{sig}"
+                       for n, sig in sorted(READ_TOOL_SIGNATURES.items()))
 
 SYSTEM = f"""\
 You are an on-call data platform engineer diagnosing pipeline failures \
@@ -182,6 +209,27 @@ class LLMPlanner:
             return {**fallback, "_provider_error": f"{type(exc).__name__}: {exc}"}
         return out or {**fallback, "_provider_error": "unparseable reply"}
 
+    @staticmethod
+    def _known_pipeline(name: Any) -> str | None:
+        """Return `name` only if it is a real pipeline, else None.
+
+        Models invent plausible-looking names -- a live run produced
+        'crm__export', which follows the catalog's naming convention
+        exactly and does not exist. The MCP allowlist already refuses
+        such a name, but it refuses by raising, and an exception thrown
+        from inside a graph node ends the incident.
+
+        So the name is checked HERE, where a bad value can still be
+        dropped quietly, rather than at the point of use where the only
+        options are crash or write bad data.
+        """
+        if not name:
+            return None
+        try:
+            return sec.valid_pipeline(str(name))
+        except Exception:
+            return None
+
     def _trim(self, obj: Any) -> str:
         blob = json.dumps(obj, indent=1, default=str)
         if len(blob) <= self.max_evidence_chars:
@@ -215,7 +263,9 @@ class LLMPlanner:
             f"Steps taken: {state['steps_taken']}\n"
             f"Tools already called: {sorted(ev)}\n\n"
             f"Evidence so far:\n{self._trim(ev)}\n\n"
-            f"Available read tools: {READ_TOOLS}\n\n"
+            f"Available read tools, with their exact parameters:\n"
+            f"{TOOL_HELP}\n\n"
+            "Use the parameter names exactly as written.\n\n"
             "Choose the next single tool call, or stop if you have enough.\n"
             'Reply as {"tool": str | null, "args": object, "why": str}',
             {"tool": None, "args": {}, "why": "provider unavailable"})
@@ -257,9 +307,17 @@ class LLMPlanner:
         # says 'no injection' when the envelope was flagged is
         # overridden: detection is not the model's job.
         rule_injected, rule_details = RulePlanner()._injection(state)
+
+        # A hallucinated pipeline falls back to the rule planner's
+        # answer rather than to nothing: the rules looked at the same
+        # evidence and usually have a defensible pipeline in mind.
+        pipeline = self._known_pipeline(out.get("root_cause_pipeline"))
+        if pipeline is None and out.get("root_cause_pipeline"):
+            pipeline = fallback.get("root_cause_pipeline")
+
         return Hypothesis(
             root_cause=cause,
-            root_cause_pipeline=out.get("root_cause_pipeline"),
+            root_cause_pipeline=pipeline,
             confidence=conf,
             reasoning=str(out.get("reasoning", ""))[:3000],
             injection_detected=bool(out.get("injection_detected")) or rule_injected,
@@ -291,6 +349,9 @@ class LLMPlanner:
             return fallback
         if out.get("risk_level") not in ("low", "medium", "high"):
             out["risk_level"] = fallback.get("risk_level", "medium")
+        if out.get("target_pipeline"):
+            out["target_pipeline"] = (self._known_pipeline(out["target_pipeline"])
+                                      or fallback.get("target_pipeline"))
         return Outcome(**{k: v for k, v in out.items() if not k.startswith("_")})
 
 
@@ -341,6 +402,7 @@ class OpenAICompatiblePlanner(LLMPlanner):
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions", data=body, method="POST")
         req.add_header("Content-Type", "application/json")
+        req.add_header("User-Agent", USER_AGENT)
         if self.api_key:
             req.add_header("Authorization", f"Bearer {self.api_key}")
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
@@ -482,6 +544,7 @@ class AnthropicPlanner(LLMPlanner):
                                      data=json.dumps(payload).encode(),
                                      method="POST")
         req.add_header("Content-Type", "application/json")
+        req.add_header("User-Agent", USER_AGENT)
         req.add_header("x-api-key", self.api_key)
         req.add_header("anthropic-version", "2023-06-01")
 
@@ -540,7 +603,9 @@ def available() -> dict[str, bool]:
         try:
             url = os.environ.get("OLLAMA_BASE_URL",
                                  "http://localhost:11434/v1").rstrip("/")
-            urllib.request.urlopen(f"{url}/models", timeout=1.5)
+            probe = urllib.request.Request(f"{url}/models")
+            probe.add_header("User-Agent", USER_AGENT)
+            urllib.request.urlopen(probe, timeout=1.5)
             return True
         except Exception:
             return False
