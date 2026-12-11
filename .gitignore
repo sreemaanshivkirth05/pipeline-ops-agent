@@ -24,3 +24,6 @@ eval_results/
 
 # Generated dashboard (regenerate with: python -m ops.dashboard)
 dashboard.html
+
+# Recorded transcripts (regenerate with: python -m ops.record_run)
+recorded_run.json
