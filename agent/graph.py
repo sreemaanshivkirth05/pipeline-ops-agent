@@ -45,6 +45,7 @@ there is no edge from decide to execute. Approval is structural.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import os
 import time
 from typing import Any
@@ -110,12 +111,45 @@ def _audited(fn, tool: str, incident_id: str | None,
     return result, ms, err
 
 
+# Argument names a model is likely to reach for instead of the real
+# one. Coercing them is not papering over a bug: the intent is
+# unambiguous, and refusing a call because the model wrote `pipeline`
+# rather than `pipeline_name` wastes a request and, as a live run
+# showed, can make it abandon the investigation entirely.
+ARG_ALIASES = {
+    "pipeline": "pipeline_name", "name": "pipeline_name",
+    "pipeline_id": "pipeline_name",
+    "table": "table_name", "target_table": "table_name",
+    "column": "column_name",
+    "team": "team_name", "owner_team": "team_name",
+    "date": "logical_date", "day": "logical_date",
+    "lookback_days": "days", "num_days": "days",
+}
+
+
+def _normalise_args(fn, args: dict) -> tuple[dict, list[str]]:
+    """Map near-miss argument names, and drop ones the tool has no slot for."""
+    accepted = set(inspect.signature(fn).parameters)
+    out, dropped = {}, []
+    for key, value in (args or {}).items():
+        target = key if key in accepted else ARG_ALIASES.get(key)
+        if target in accepted and target not in out:
+            out[target] = value
+        else:
+            dropped.append(key)
+    return out, dropped
+
+
 def _call(tool: str, args: dict,
           incident_id: str | None = None) -> tuple[Any, int, str | None]:
     fn = INVESTIGATION_TOOLS.get(tool)
     if fn is None:
         return None, 0, f"unknown or non-read tool: {tool}"
-    return _audited(fn, tool, incident_id, **args)
+    clean, dropped = _normalise_args(fn, args)
+    result, ms, err = _audited(fn, tool, incident_id, **clean)
+    if err and dropped:
+        err = f"{err} (ignored unexpected arguments: {', '.join(dropped)})"
+    return result, ms, err
 
 
 # =====================================================================
@@ -347,10 +381,29 @@ def node_decide(state: IncidentState) -> dict:
 
 
 def node_propose(state: IncidentState) -> dict:
+    """Record the diagnosis and propose a fix.
+
+    Wrapped because the planner's output reaches validated writes here.
+    A live run had a model invent a pipeline name that passed every
+    shape check and did not exist; the allowlist refused it, correctly,
+    by raising -- and the exception ended the incident instead of the
+    proposal. Losing a whole diagnosis because the last field was wrong
+    is a worse outcome than escalating with everything already learned.
+    """
     h, o = state["hypothesis"], state["outcome"]
     inc = state["incident_id"]
     r = state.get("routing") or {}
 
+    try:
+        return _propose(state, h, o, inc, r)
+    except SecurityError as exc:
+        return {"status": "escalated", "escalated": True,
+                "notes": [f"proposal rejected by the security boundary: {exc}. "
+                          "Escalating with the evidence gathered."]}
+
+
+def _propose(state: IncidentState, h: dict, o: dict, inc: str,
+             r: dict) -> dict:
     T.record_diagnosis(
         inc, h["root_cause"], h.get("root_cause_pipeline"),
         h.get("confidence", 0.0), h.get("reasoning", ""),
