@@ -18,11 +18,20 @@ import argparse
 import json
 import math
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from agent.providers import get_planner
-from evals.harness import DEV_SET, HELD_OUT, RunResult, Score, run_split, score
+from evals.harness import (
+    DEV_SET,
+    HELD_OUT,
+    RunResult,
+    Score,
+    run_scenario,
+    run_split,
+    score,
+)
 
 OUT_DIR = Path("eval_results")
 BAR = "=" * 78
@@ -153,6 +162,62 @@ def _serialise(s: Score, results: list[RunResult]) -> dict:
     }
 
 
+def _partial_path(out: Path, planner: str, split: str) -> Path:
+    return out / f"partial-{planner}-{split}.jsonl"
+
+
+def run_split_resumable(split: str, repeats: int, planner_name: str,
+                        out_dir: Path, max_seconds: float | None,
+                        quiet: bool) -> tuple[list[RunResult], bool]:
+    """Run a split, skipping work already on disk, and stop on a clock.
+
+    A full run against a rate-limited free tier takes many minutes. If
+    it dies at case 30 of 35 and has to start from scratch, it burns a
+    daily quota to learn nothing. So each result is appended as it
+    completes and a restart picks up where it left off.
+
+    Returns the results so far and whether the split is complete.
+    """
+    import dataclasses
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = _partial_path(out_dir, planner_name, split)
+
+    done: dict[tuple[str, int], dict] = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            done[(rec["scenario_id"], rec["repeat"])] = rec
+
+    from evals.harness import _scenarios
+    wanted = [(sid, r) for r in range(repeats)
+              for sid in sorted(_scenarios(split))]
+    todo = [key for key in wanted if key not in done]
+
+    started = time.monotonic()
+    ran_out_of_time = False
+    with path.open("a") as fh:
+        for sid, repeat in todo:
+            if max_seconds and time.monotonic() - started > max_seconds:
+                ran_out_of_time = True
+                break
+            result = run_scenario(split, sid, repeat)
+            rec = dataclasses.asdict(result)
+            fh.write(json.dumps(rec, default=str) + "\n")
+            fh.flush()
+            done[(sid, repeat)] = rec
+            if not quiet:
+                print("." if result.passed else "F", end="", flush=True)
+
+    results = [RunResult(**{k: v for k, v in rec.items()
+                            if k in RunResult.__dataclass_fields__})
+               for rec in done.values()]
+    complete = len(done) >= len(wanted) and not ran_out_of_time
+    return results, complete
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="run the eval suite")
     ap.add_argument("--split", choices=[DEV_SET, HELD_OUT, "both"],
@@ -162,6 +227,10 @@ def main() -> int:
                     help="exit non-zero if a gate fails")
     ap.add_argument("--out", default=str(OUT_DIR))
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--resume", action="store_true",
+                    help="append results to disk and skip completed cases")
+    ap.add_argument("--max-seconds", type=float, default=None,
+                    help="stop cleanly after this long; rerun with --resume")
     args = ap.parse_args()
 
     planner = get_planner()
@@ -179,16 +248,32 @@ def main() -> int:
     }
 
     splits = [DEV_SET, HELD_OUT] if args.split == "both" else [args.split]
+    incomplete = []
     for split in splits:
         print(f"\nrunning {split}", end=" ")
-        results = run_split(split, repeats=args.repeats, progress=tick)
+        if args.resume:
+            results, complete = run_split_resumable(
+                split, args.repeats, planner.name, Path(args.out),
+                args.max_seconds, args.quiet)
+            if not complete:
+                incomplete.append(split)
+        else:
+            results = run_split(split, repeats=args.repeats, progress=tick)
+            complete = True
         print()
+        if not results:
+            print("  no results yet")
+            continue
         s = score(results)
         scores[split] = s
         payload[split] = _serialise(s, results)
         print_score(s)
 
-    if len(scores) == 2:
+    if incomplete:
+        print(f"\n  PARTIAL: {', '.join(incomplete)} not finished. "
+              "Rerun the same command to continue.")
+
+    if len(scores) == 2 and not incomplete:
         print_gap(scores[DEV_SET], scores[HELD_OUT])
 
     out = Path(args.out)
