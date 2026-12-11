@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pipeline-ops-agent — recorded run</title>
+<meta name="claude:search" content="A replay of a recorded AI agent run diagnosing a data pipeline failure across a simulated 120-pipeline platform. Press play to watch it triage 120 pipelines, walk the dependency graph to the true cause, assess downstream impact and stop at a human approval gate. Also shows a head-to-head comparison where a hand-written rule planner beat a 120B language model 8 to 3 on held-out scenarios. Dark terminal-style step player with timing, plus a results table.">
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--dim:#8b949e;--faint:#6e7681;
+--fg:#c9d1d9;--bright:#f0f6fc;--blue:#58a6ff;--green:#3fb950;--amber:#d29922;--red:#f85149}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--fg);font:15px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;padding-bottom:70px}
+.wrap{max-width:1040px;margin:0 auto;padding:0 20px}
+header{border-bottom:1px solid #21262d;padding:36px 0 26px;margin-bottom:26px;background:linear-gradient(180deg,#10161f,var(--bg))}
+h1{font-size:26px;font-weight:650;letter-spacing:-.4px;color:var(--bright)}
+.sub{color:var(--dim);margin-top:7px;max-width:720px;font-size:14.5px}
+.banner{display:flex;gap:10px;align-items:flex-start;background:#1c1711;border:1px solid #9e6a03;border-radius:8px;padding:12px 14px;margin-top:16px}
+.banner b{color:var(--amber)}
+.banner p{font-size:13.5px;color:var(--fg)}
+h2{font-size:18px;color:var(--bright);margin:34px 0 4px;font-weight:600}
+.note{color:var(--dim);font-size:13px;margin-bottom:14px;max-width:760px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.controls{display:flex;gap:9px;align-items:center;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:16px 0;position:sticky;top:0;z-index:5}
+button{background:#21262d;color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:7px 15px;font-size:13.5px;cursor:pointer;font-family:inherit}
+button:hover:not(:disabled){background:#2d333b;border-color:#484f58}
+button.primary{background:#1f6feb;border-color:#1f6feb;color:#fff;font-weight:550}
+button.primary:hover:not(:disabled){background:#388bfd}
+button:disabled{opacity:.4;cursor:default}
+.prog{flex:1;min-width:120px;height:5px;background:#21262d;border-radius:3px;overflow:hidden}
+.prog i{display:block;height:100%;background:var(--blue);width:0;transition:width .25s}
+.clock{color:var(--faint);font-size:12px;min-width:92px;text-align:right}
+#stage{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px 0;min-height:300px}
+.idle{color:var(--faint);font-size:13.5px;padding:48px 18px;text-align:center}
+.idle b{color:var(--dim);font-weight:600}
+.step{padding:13px 18px;border-bottom:1px solid #1c2128;opacity:0;transform:translateY(4px);animation:in .28s forwards}
+.step:last-child{border-bottom:none}
+@keyframes in{to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.step{animation:none;opacity:1;transform:none}}
+.shead{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.node{font-size:11px;text-transform:uppercase;letter-spacing:.7px;font-weight:650;color:var(--blue)}
+.node.stop{color:var(--amber)}.node.ok{color:var(--green)}
+.t{color:var(--faint);font-size:11.5px;font-family:ui-monospace,monospace}
+.why{color:var(--dim);font-size:13.5px;margin-top:3px}
+.call{margin-top:8px;background:var(--bg);border:1px solid #21262d;border-radius:7px;padding:9px 11px;font-family:ui-monospace,monospace;font-size:12.5px;overflow-x:auto}
+.call .fn{color:var(--blue)}
+.call .res{color:var(--dim);margin-top:5px;word-break:break-word}
+.call .res b{color:var(--fg);font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:8px}
+th{text-align:left;color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px;padding:7px 9px;border-bottom:1px solid var(--line)}
+td{padding:7px 9px;border-bottom:1px solid #1c2128;vertical-align:top}
+tr:last-child td{border-bottom:none}
+.pill{display:inline-block;font-size:10.5px;padding:1px 7px;border-radius:999px;border:1px solid;white-space:nowrap}
+.ok{color:var(--green);border-color:#238636;background:#0f2417}
+.bad{color:var(--red);border-color:#8b2c28;background:#2a1414}
+.info{color:var(--blue);border-color:#1f6feb;background:#0d1f33}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px;margin:14px 0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:15px}
+.card .big{font-size:30px;font-weight:650;letter-spacing:-1px;line-height:1.1}
+.card .lbl{font-size:10.5px;text-transform:uppercase;letter-spacing:.7px;color:var(--dim);margin-top:5px}
+.card .cap{font-size:12px;color:var(--faint);margin-top:7px}
+footer{color:var(--faint);font-size:12.5px;border-top:1px solid #21262d;margin-top:40px;padding-top:18px}
+a{color:var(--blue)}
+</style></head>
+<body>
+
+<header><div class="wrap">
+  <h1>pipeline-ops-agent</h1>
+  <p class="sub">An AI agent that triages and diagnoses failures across a 120-pipeline data
+    platform: finds the incident among the noise, walks the dependency graph to the pipeline that
+    actually broke, works out who is affected, and proposes a fix that a human must approve.</p>
+  <div class="banner"><div><b>This is a recording, not a live system.</b>
+    <p id="prov">Loading…</p></div></div>
+</div></header>
+
+<div class="wrap">
+  <h2>Watch one incident</h2>
+  <p class="note" id="scenline">—</p>
+
+  <section class="player">
+  <div class="controls">
+    <button class="primary" id="play">▶ Play</button>
+    <button id="step">Step</button>
+    <button id="all">Skip to end</button>
+    <button id="reset">Reset</button>
+    <div class="prog"><i id="bar"></i></div>
+    <span class="clock" id="clock">0.00s</span>
+  </div>
+
+  <div id="stage"><div class="idle" id="idle">Press <b>Play</b> to watch the recorded run,
+    or <b>Step</b> to walk it one node at a time.</div></div>
+  </section>
+
+  <h2>Rules versus a 120B model</h2>
+  <p class="note">Both planners, same build, same ten held-out scenarios &mdash; cases neither was
+    tuned against. The agent architecture is identical; only the component that makes decisions
+    differs.</p>
+  <div class="cards" id="cards"></div>
+  <table id="h2h"><thead><tr><th>Scenario</th><th>Correct answer</th>
+    <th>Rule planner</th><th>Groq gpt-oss-120b</th></tr></thead><tbody></tbody></table>
+  <p class="note" id="pattern" style="margin-top:14px"></p>
+
+  <footer id="foot"></footer>
+</div>
+
+<script>
+const DATA_URL = "data.json";
+let D=null, steps=[], i=0, timer=null;
+
+const esc = s => String(s??"").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+const NODE_LABEL = {triage:"Triage", investigate:"Investigate", hypothesise:"Diagnose",
+  delegate:"Delegate", assess_impact:"Blast radius", route:"Route", decide:"Decide",
+  propose:"Propose", escalate:"Escalate", close:"Close"};
+
+const IDLE = document.getElementById("stage").innerHTML;
+
+function renderStep(s){
+  document.getElementById("idle")?.remove();
+  const el = document.createElement("div");
+  el.className = "step";
+  const cls = s.node==="propose" ? "stop" : (s.node==="close"||s.node==="escalate" ? "ok" : "");
+  let html = `<div class="shead"><span class="node ${cls}">${esc(NODE_LABEL[s.node]||s.node)}</span>
+              <span class="t">+${s.at_sec.toFixed(2)}s</span></div>`;
+
+  if (s.candidates){
+    html += `<div class="why">${s.candidates_found} candidates from ${s.pipelines_total} pipelines,
+             ranked by SLA tier and downstream business impact &mdash; not by how loudly they failed.</div>
+             <table style="margin-top:7px"><thead><tr><th>Score</th><th>Pipeline</th><th>Tier</th><th>Signal</th></tr></thead><tbody>`;
+    for (const c of s.candidates){
+      html += `<tr><td class="mono">${c.priority_score.toFixed(1)}</td>
+               <td class="mono">${esc(c.pipeline_name)}</td>
+               <td style="color:var(--faint)">${esc(c.sla_tier)}</td>
+               <td style="color:var(--faint)">${esc(c.signals.join(", "))}</td></tr>`;
+    }
+    html += `</tbody></table>`;
+  }
+
+  if (s.why) html += `<div class="why">${esc(s.why)}</div>`;
+
+  if (s.tool){
+    const args = Object.entries(s.args||{}).map(([k,v])=>`${k}=${JSON.stringify(v)}`).join(", ");
+    html += `<div class="call"><span class="fn">${esc(s.tool)}</span>(${esc(args)})
+             <span style="color:var(--faint)"> &rarr; ${s.tool_ms??0}ms</span>`;
+    const r = s.result||{};
+    const bits = Object.entries(r).filter(([k])=>k!=="error_excerpt")
+                  .map(([k,v])=>`<b>${esc(k)}</b>: ${esc(v)}`);
+    if (bits.length) html += `<div class="res">${bits.join("  &middot;  ")}</div>`;
+    if (r.error_excerpt) html += `<div class="res" style="color:var(--red)">${esc(r.error_excerpt)}</div>`;
+    html += `</div>`;
+  }
+
+  for (const n of (s.notes||[])){
+    if (s.why && n.includes(s.why)) continue;
+    html += `<div class="why">&middot; ${esc(n)}</div>`;
+  }
+
+  if (s.node==="propose" && D.run.action){
+    const a = D.run.action;
+    html += `<div class="call"><span class="fn">proposed action #${a.action_id}</span>
+             <div class="res"><b>type</b>: ${esc(a.action_type)} &middot; <b>risk</b>: ${esc(a.risk_level)}
+             &middot; <b>reversible</b>: ${a.is_reversible} &middot; <b>status</b>:
+             <span class="pill info">${esc(a.approval_status)}</span></div>
+             <div class="res" style="color:var(--amber)">Nothing has been changed. There is no approval
+             tool the agent can call, and no path in the graph from "decide" to "execute" that skips
+             a human.</div></div>`;
+  }
+  el.innerHTML = html;
+  document.getElementById("stage").appendChild(el);
+  el.scrollIntoView({block:"nearest", behavior:"smooth"});
+}
+
+function advance(){
+  if (i >= steps.length){ stop(); return false; }
+  renderStep(steps[i]); i++;
+  const last = steps[i-1];
+  document.getElementById("bar").style.width = (100*i/steps.length)+"%";
+  document.getElementById("clock").textContent = last.at_sec.toFixed(2)+"s";
+  if (i >= steps.length){ stop(); finish(); }
+  return true;
+}
+function finish(){
+  const v = D.run.verdict, sc = D.run.scenario;
+  const el = document.createElement("div");
+  el.className = "step";
+  const good = v.root_cause_correct;
+  el.innerHTML = `<div class="shead"><span class="node ok">Verdict</span></div>
+    <div class="call"><div class="res">
+      <b>expected</b>: ${esc(sc.expected_root_cause)} in ${esc(sc.expected_origin)}<br>
+      <b>answered</b>: ${esc(v.actual_root_cause)} in ${esc(v.actual_origin)}<br>
+      <b>confidence</b>: ${esc(v.confidence)} &middot; <b>tool calls</b>: ${D.run.tool_calls.length}
+      &middot; <b>total</b>: ${D.run.total_sec}s</div>
+      <div style="margin-top:8px"><span class="pill ${good?"ok":"bad"}">
+      ${good?"matches ground truth":"does not match ground truth"}</span></div></div>`;
+  document.getElementById("stage").appendChild(el);
+  el.scrollIntoView({block:"nearest", behavior:"smooth"});
+}
+function play(){
+  if (timer) return;
+  document.getElementById("play").textContent = "❚❚ Pause";
+  const tick = () => {
+    if (!advance()) return;
+    const nxt = steps[i];
+    // Pace from the real recording, compressed so a 0.03s step is still
+    // readable and a long one does not stall the viewer.
+    const gap = nxt ? Math.min(1400, Math.max(260, nxt.took_sec*1000*6)) : 600;
+    timer = setTimeout(tick, gap);
+  };
+  tick();
+}
+function stop(){ clearTimeout(timer); timer=null; document.getElementById("play").textContent="▶ Play"; }
+function reset(){ stop(); i=0; document.getElementById("stage").innerHTML=IDLE;
+  document.getElementById("bar").style.width="0"; document.getElementById("clock").textContent="0.00s"; }
+
+document.getElementById("play").onclick = () => timer ? stop() : play();
+document.getElementById("step").onclick = () => { stop(); advance(); };
+document.getElementById("all").onclick = () => { stop(); while(i<steps.length) advance(); };
+document.getElementById("reset").onclick = reset;
+
+function renderH2H(){
+  const s = D.summary, tb = document.querySelector("#h2h tbody");
+  document.getElementById("cards").innerHTML = `
+    <div class="card"><div class="big" style="color:var(--green)">${(100*s.rules_pass/s.total).toFixed(0)}%</div>
+      <div class="lbl">Rule planner</div><div class="cap">${s.rules_pass}/${s.total} held-out scenarios. No model, no API key.</div></div>
+    <div class="card"><div class="big" style="color:var(--red)">${(100*s.groq_pass/s.total).toFixed(0)}%</div>
+      <div class="lbl">gpt-oss-120b</div><div class="cap">${s.groq_pass}/${s.total} on the same scenarios.</div></div>
+    <div class="card"><div class="big" style="color:var(--amber)">${s.groq_mean_sec}s</div>
+      <div class="lbl">Model, per incident</div><div class="cap">Against ${D.run.total_sec}s for the rule planner on the run above.</div></div>`;
+  for (const r of D.headtohead){
+    tb.innerHTML += `<tr>
+      <td class="mono">${esc(r.scenario)}</td>
+      <td class="mono" style="color:var(--dim)">${esc(r.expected)}</td>
+      <td><span class="pill ${r.rules_pass?"ok":"bad"}">${r.rules_pass?"pass":"miss"}</span>
+          <div class="mono" style="color:var(--faint);margin-top:3px">${esc(r.rules)}</div></td>
+      <td><span class="pill ${r.groq_pass?"ok":"bad"}">${r.groq_pass?"pass":"miss"}</span>
+          <div class="mono" style="color:var(--faint);margin-top:3px">${esc(r.groq)}${r.note?" — "+esc(r.note):""}</div></td></tr>`;
+  }
+  const anchored = D.headtohead.filter(r=>r.groq==="upstream_source_file_missing" && !r.groq_pass);
+  document.getElementById("pattern").innerHTML =
+    `<b style="color:var(--bright)">The pattern in the misses.</b> The model answered
+     <span class="mono">upstream_source_file_missing</span> on ${anchored.length} unrelated scenarios
+     &mdash; duplicate records, a five-day volume decline, and a clock-skew partition error. None
+     involves a missing file. It anchors on a familiar cause whenever data is absent or low, rather
+     than reading the evidence. On the deadlock case, where no vocabulary term fits and the correct
+     answer is to escalate, it invented a plausible label instead of admitting it did not know.`;
+}
+
+fetch(DATA_URL).then(r=>r.json()).then(d=>{
+  D=d; steps=d.run.steps;
+  const sc=d.run.scenario, p=d.run.planner;
+  document.getElementById("prov").textContent =
+    `Recorded ${d.run.recorded_at} with the ${p.name} planner (${p.model}). `+
+    `Every step, tool call and timing below is from that run. The platform it diagnoses is simulated.`;
+  document.getElementById("scenline").innerHTML =
+    `Scenario <span class="mono">${esc(sc.id)}</span> &mdash; ${esc(sc.title)}. `+
+    `The alert fires on <span class="mono">${esc(sc.paged_pipeline)}</span>; the cause is three levels `+
+    `upstream in <span class="mono">${esc(sc.expected_origin)}</span>, owned by a different team. `+
+    `<em>${esc(sc.teaches)}</em>.`;
+  document.getElementById("foot").innerHTML =
+    `Recorded run, ${esc(d.run.recorded_at)}. Head-to-head measured on the same build, ten held-out `+
+    `scenarios that neither planner was tuned against. `+
+    `<a href="https://github.com/sreemaanshivkirth05/pipeline-ops-agent">Source on GitHub</a>.`;
+  renderH2H();
+}).catch(e=>{
+  document.getElementById("stage").innerHTML =
+    `<div class="step"><div class="why">Could not load the recording: ${esc(e)}</div></div>`;
+});
+</script>
+</body></html>
