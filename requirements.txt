@@ -5,6 +5,7 @@ mcp>=2.0,<3                  # Model Context Protocol SDK (2.x: MCPServer)
 # Development
 pytest>=8.0
 pgserver>=0.1.4              # self-contained Postgres for sandboxes without Docker
+pyarrow>=15.0                # reads TLC parquet footers (warehouse/tlc.py)
 
 # Agent orchestration
 langgraph>=1.0,<2
