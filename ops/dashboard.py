@@ -228,9 +228,10 @@ tool calls : {st.get('steps_taken')}</div>
            accepts after-hours pages: {routing.get('accepts_after_hours')}</p>
       </div>
       <div class="step stop"><h4>5 &middot; Propose &mdash; and stop</h4>
-        <p>{'Action #%s (%s, risk %s) is <strong>pending</strong>. Nothing has been changed.'
-            % (action['action_id'], e(action['action_type']), e(action['risk_level']))
-           if action else 'No action proposed.'}</p>
+        <p>{f"Action #{action['action_id']} ({e(action['action_type'])}, "
+            f"risk {e(action['risk_level'])}) is <strong>pending</strong>. "
+            "Nothing has been changed."
+            if action else 'No action proposed.'}</p>
         <div class="mono">python -m ops.approve --approve {action['action_id'] if action else 'N'} --as &lt;username&gt;</div>
         <p style="margin-top:9px">There is no approval tool the agent can call, and no graph edge
            from <span class="mono">decide</span> to <span class="mono">execute</span>.
