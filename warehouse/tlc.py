@@ -42,6 +42,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import io
 import itertools
 import json
@@ -204,28 +205,70 @@ def read_partition_metadata(dataset: str, year: int, month: int) -> dict:
     return record
 
 
-def fetch(datasets=DATASETS, start_year=2019, end_year=2025, limit=None) -> list[dict]:
+def fetch(
+    datasets=DATASETS,
+    start_year=2019,
+    end_year=2025,
+    limit=None,
+    workers=8,
+) -> list[dict]:
     """Sweep partitions and collect their metadata.
 
     The default window starts at 2019 because that is where the congestion
     surcharge appears, and the window has to include the pre-change months for
     a schema change to be detectable at all.
+
+    Each partition costs one round trip and almost no compute, so the sweep is
+    latency-bound: serially it is ~3s per partition, which is over ten minutes
+    for the default window. The fetches are independent, so they run on a small
+    thread pool. ``workers`` is kept deliberately low -- this is someone else's
+    public CDN, and the job is metadata collection, not a load test.
     """
+    targets = [
+        (dataset, year, month)
+        for dataset in datasets
+        for year in range(start_year, end_year + 1)
+        for month in range(1, 13)
+    ]
+    if limit is not None:
+        targets = targets[:limit]
+
     records: list[dict] = []
-    for dataset in datasets:
-        for year in range(start_year, end_year + 1):
-            for month in range(1, 13):
-                if limit is not None and len(records) >= limit:
-                    return records
-                rec = read_partition_metadata(dataset, year, month)
-                records.append(rec)
-                mark = "ok " if rec.get("available") else "-- "
-                detail = (
-                    f"{rec['num_rows']:>12,} rows  {len(rec['columns']):>2} cols"
-                    if rec.get("available")
-                    else rec.get("error", "")
-                )
-                print(f"  {mark}{dataset:7s} {rec['partition']}  {detail}", flush=True)
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(read_partition_metadata, d, y, m): (d, y, m)
+            for d, y, m in targets
+        }
+        for future in concurrent.futures.as_completed(futures):
+            dataset, year, month = futures[future]
+            try:
+                rec = future.result()
+            except Exception as exc:
+                rec = {
+                    "dataset": dataset,
+                    "year": year,
+                    "month": month,
+                    "partition": f"{year:04d}-{month:02d}",
+                    "available": False,
+                    "error": f"{type(exc).__name__}: {exc}"[:200],
+                }
+            records.append(rec)
+            done += 1
+            mark = "ok " if rec.get("available") else "-- "
+            detail = (
+                f"{rec['num_rows']:>12,} rows  {len(rec['columns']):>2} cols"
+                if rec.get("available")
+                else rec.get("error", "")
+            )
+            print(
+                f"  [{done:>3}/{len(targets)}] {mark}{dataset:7s} {rec['partition']}  {detail}",
+                flush=True,
+            )
+
+    # as_completed yields in finishing order; restore a deterministic order so
+    # the committed JSON does not churn between runs.
+    records.sort(key=lambda r: (r["dataset"], r["year"], r["month"]))
     return records
 
 
@@ -356,10 +399,13 @@ def main() -> int:
     ap.add_argument("--end-year", type=int, default=2025)
     ap.add_argument("--datasets", nargs="+", default=list(DATASETS))
     ap.add_argument("--limit", type=int, default=None, help="stop after N partitions")
+    ap.add_argument("--workers", type=int, default=8, help="concurrent footer fetches")
     args = ap.parse_args()
 
     if args.fetch:
-        records = fetch(args.datasets, args.start_year, args.end_year, args.limit)
+        records = fetch(
+            args.datasets, args.start_year, args.end_year, args.limit, args.workers
+        )
         path = write(records)
         ok = sum(1 for r in records if r.get("available"))
         print(f"\nwrote {path.relative_to(ROOT)}: {ok}/{len(records)} partitions")
