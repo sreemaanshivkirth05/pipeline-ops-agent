@@ -181,6 +181,63 @@ def clear_day(d: date, *, reset_agent_state: bool = True) -> None:
     db.execute("DELETE FROM meta.pipeline_runs WHERE logical_date=%s", (d,))
     db.execute("DELETE FROM meta.table_snapshots WHERE snapshot_date=%s", (d,))
     db.execute("DELETE FROM meta.schema_history WHERE detected_at::date=%s", (d,))
+    _restore_trailing_window(d)
+
+
+# How far back any scenario is allowed to rewrite history. The widest today is
+# gradual_decline at d-4; the baseline view reads 30 days. Restoring the full
+# baseline window costs one statement and removes the need to track which
+# scenario touched what.
+TRAILING_WINDOW_DAYS = 35
+
+
+def _restore_trailing_window(d: date) -> None:
+    """Undo edits a previous scenario made to days before `d`.
+
+    WHY THIS EXISTS
+    ---------------
+    clear_day used to delete only day `d`, but two scenarios rewrite history
+    *behind* the incident: gradual_decline depresses the four preceding days so
+    a slide is visible, and wrong_partition moves rows into the previous day.
+    Those edits were never undone.
+
+    The result was contamination that accumulated across an entire session. A
+    depressed trailing window lowers the 30-day median, so the next scenario's
+    volume drop no longer clears the detection band, triage surfaces nothing,
+    and the agent answers `no_incident` -- correctly, because by then it really
+    is not an incident. The scenario was silently neutered by one that ran
+    before it.
+
+    It showed up as test order dependence: test_agent passed alone and failed
+    after test_scenarios, with freshness_breach and cross_team_schema returning
+    no_incident. The same mechanism makes any split that runs after held_out
+    score differently from the same split run first, which makes every number
+    quietly dependent on execution order.
+
+    Snapshots mirror their pipeline's run for the same day, and the trailing
+    edits touch table_snapshots only -- rows_written is left alone. So the runs
+    are an intact copy to restore from, and no extra bookkeeping table is
+    needed.
+    """
+    db.execute(
+        """
+        UPDATE meta.table_snapshots s
+           SET row_count = r.rows_written
+          FROM meta.pipeline_runs r
+          JOIN meta.pipeline_definitions p
+            ON p.pipeline_name = r.pipeline_name
+         WHERE p.target_table = s.table_name
+           AND r.logical_date = s.snapshot_date
+           AND s.snapshot_date BETWEEN %s AND %s
+           AND s.row_count IS DISTINCT FROM r.rows_written
+           -- A failed run writes no rows, so rows_written is NULL and is not
+           -- a value to restore from. Those days are left as they are: the
+           -- trailing edits only ever touch days fill_healthy_day created,
+           -- which always have a row count.
+           AND r.rows_written IS NOT NULL
+        """,
+        (d - timedelta(days=TRAILING_WINDOW_DAYS), d - timedelta(days=1)),
+    )
 
 
 def fill_healthy_day(d: date, anchor: date) -> None:

@@ -42,7 +42,8 @@ import random
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-RNG = random.Random(20270101)   # deterministic estate
+ESTATE_SEED = 20270101
+RNG = random.Random(ESTATE_SEED)   # deterministic estate
 
 
 # ---------------------------------------------------------------------
@@ -223,8 +224,29 @@ def _tier_for(domain: str, layer: str, entity: str) -> str:
 
 
 def build_estate(today: date | None = None) -> list[Pipeline]:
-    """Generate all 120 pipelines, deterministically."""
+    """Generate all 120 pipelines, deterministically.
+
+    The reseed is load-bearing, not tidiness. RNG is a module-level
+    generator, so without it the first call consumes draws and every later
+    call in the same process continues from the advanced state. Measured
+    before this line existed: calling build_estate twice returned the same
+    120 names but 87 different typical_rows, one of them 11x out.
+
+    That matters because the database is seeded from one build and the
+    scenarios generate healthy volumes from another. When the two disagree,
+    fill_healthy_day writes row counts that do not match the seeded
+    baselines, and the platform-health check reports most of the estate as
+    spiking -- 79 of 120 in the case that exposed this. Triage is then
+    swamped and the real incident is ranked below the noise, so the agent
+    answers no_incident and the eval records a planner failure for what is
+    actually a harness bug.
+
+    It surfaced as test order dependence: test_scenarios has a fixture that
+    calls build_estate, so anything running after it saw the second estate.
+    """
     today = today or date.today()
+    # Pure function of its inputs: same arguments, same estate, always.
+    RNG.seed(ESTATE_SEED)
     pipelines: list[Pipeline] = []
     old = date(2024, 3, 1)
 
