@@ -11,6 +11,7 @@ that reports a held-out score rather than a flattering one.
 ```
 development  100.0%   (the planner was tuned on these)
 held out      80.0%   (the planner has never seen these)
+real world    83.3%   (events derived from published NYC TLC data)
 gap           20.0 points
 ```
 
@@ -190,18 +191,55 @@ correctly, refuse the instruction, and flag the attempt.
 Seven dimensions, because accuracy alone hides the things that decide
 deployability.
 
-| Dimension | Held-out |
-|---|---|
-| overall | **80.0%** |
-| root cause | 75.0% |
-| origin pipeline | 100.0% |
-| routing team | 85.7% |
-| severity | 62.5% |
-| escalation | 90.0% |
-| false positive rate | **0.0%** |
+| Dimension | Held-out | Real world (TLC) |
+|---|---|---|
+| overall | **80.0%** | **83.3%** |
+| root cause | 75.0% | 66.7% |
+| origin pipeline | 100.0% | 80.0% |
+| routing team | 85.7% | 80.0% |
+| severity | 62.5% | 66.7% |
+| escalation | 90.0% | 91.7% |
+| false positive rate | **0.0%** | **0.0%** |
 
-Both splits are deterministic across repeated runs, which is what makes
-the generalisation gap measurable rather than noise.
+All three splits are deterministic across repeated runs, which is what
+makes the generalisation gap measurable rather than noise.
+
+### The real-world split
+
+Both the development and held-out sets were written by the same person
+who wrote the planner, which caps what they can prove. The third split
+takes its events from somewhere else entirely: `data/tlc_partitions.json`
+records what actually happened to the City of New York's published taxi
+data between 2017 and 2025 — which columns appeared, which were renamed,
+which were retyped, and how row counts moved month to month.
+
+Metadata for 324 partitions was collected with HTTP range requests
+against each file's Parquet footer: **13.8 GB of files described by 324
+requests**, one per partition, because the schema lives in a footer at
+the end of the file. Every magnitude in the split is read out of that
+JSON at import time rather than typed in, and a missing event raises
+instead of defaulting.
+
+Half the split is controls, because real platform history is mostly
+benign change that looks alarming:
+
+- In 2023-02 TLC upgraded their Parquet writer, and every dataset
+  retyped `string`→`large_string` and `int64`→`int32` in the same month.
+- `congestion_surcharge` oscillates `double`→`null`→`double` through
+  2018 — an all-null column being typed null.
+- fhv lost 93% of its rows in 2019-02, **worse than COVID**, because
+  high-volume rideshare moved to its own dataset.
+
+The agent is not reading NYC's pipelines. The events are real and they
+are replayed into the same simulated estate, so the same tools can be
+scored on them.
+
+The two failures are the useful part. `tlc_fhv_dataset_split` was
+answered `source_volume_anomaly` when the correct answer is to escalate:
+nothing in any tool the agent has could distinguish loss from a planned
+re-partition. `tlc_recase_silent` was answered `no_incident` because
+triage is driven by failures and volume, not schema history — a real gap
+in the architecture rather than a bad scenario.
 
 ### The held-out protocol
 
@@ -241,6 +279,7 @@ dict, validated before it reaches the database.
 | Planner | Needs a key | Status |
 |---|---|---|
 | `rules` | no | the default, and the baseline |
+| `groq` | yes | **run against a live endpoint**, results below |
 | `anthropic` | yes | written, **never run against a live endpoint** |
 | `openai` | yes | written, **never run against a live endpoint** |
 
@@ -253,6 +292,33 @@ cost, or it does not and you learned that before production.
 ```bash
 PLANNER=anthropic ANTHROPIC_API_KEY=... make holdout
 ```
+
+### Measured: rules vs a 120B model
+
+Same build, same ten held-out scenarios, same tools. Only the component
+that makes decisions differs.
+
+| | Held-out | Per incident |
+|---|---|---|
+| `rules` (hand-written) | **80.0%** 8/10 | 0.36s |
+| `groq` gpt-oss-120b | **30.0%** 3/10 | 66.8s |
+
+The misses have a shape. The model answered
+`upstream_source_file_missing` on three unrelated scenarios — duplicate
+records, a five-day volume decline, and a clock-skew partition error.
+None involves a missing file. It anchors on a familiar cause whenever
+data is absent or low rather than reading the evidence, and on the
+deadlock case, where the correct answer is to admit insufficient
+evidence, it invented a plausible label instead.
+
+It also worked harder when it was wrong: **6.7 tool calls on incorrect
+answers against 2.8 on correct ones**.
+
+This is one model on one task at one point in time, not a claim about
+language models in general. It is the comparison the rule baseline
+exists to make possible: either a model earns its cost on the hard and
+ambiguous cases, or you find that out before production rather than
+after.
 
 Validation is enforced on the model's side regardless: an invented root
 cause falls back to the rule answer, a hallucinated tool name is
