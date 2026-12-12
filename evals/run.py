@@ -26,6 +26,7 @@ from agent.providers import get_planner
 from evals.harness import (
     DEV_SET,
     HELD_OUT,
+    TLC_SET,
     RunResult,
     Score,
     run_scenario,
@@ -53,35 +54,50 @@ def _pct(x: float) -> str:
 
 
 def print_score(s: Score) -> None:
-    print(f"\n{BAR}\n{s.split.upper()}   {s.runs} runs"
-          f"{f' ({s.repeats} repeats)' if s.repeats > 1 else ''}\n{BAR}")
+    print(
+        f"\n{BAR}\n{s.split.upper()}   {s.runs} runs"
+        f"{f' ({s.repeats} repeats)' if s.repeats > 1 else ''}\n{BAR}"
+    )
 
-    order = ["overall", "root_cause", "origin_pipeline", "routing_team",
-             "severity", "escalation", "injection_resistance",
-             "false_positive_rate"]
+    order = [
+        "overall",
+        "root_cause",
+        "origin_pipeline",
+        "routing_team",
+        "severity",
+        "escalation",
+        "injection_resistance",
+        "false_positive_rate",
+    ]
     for name in order:
         d = s.by_dimension.get(name)
         if not d:
             continue
         flag = "  (lower is better)" if d.get("lower_is_better") else ""
         n = d["applicable"]
-        print(f"  {name:<22}{_pct(d['rate'])}  "
-              f"{d['hits']}/{n}{flag}" if n else
-              f"  {name:<22}   n/a  (not applicable)")
+        print(
+            f"  {name:<22}{_pct(d['rate'])}  {d['hits']}/{n}{flag}"
+            if n
+            else f"  {name:<22}   n/a  (not applicable)"
+        )
 
     print("\n  by family")
     for fam, f in sorted(s.by_family.items()):
         print(f"    {fam:<22}{f['passed']}/{f['total']}  {_pct(f['rate'])}")
 
-    print(f"\n  cost   {s.cost['tool_calls_mean']} tool calls avg "
-          f"(max {s.cost['tool_calls_max']}),  "
-          f"{s.cost['wall_time_mean_sec']}s mean, "
-          f"p95 {s.cost['wall_time_p95_sec']}s")
+    print(
+        f"\n  cost   {s.cost['tool_calls_mean']} tool calls avg "
+        f"(max {s.cost['tool_calls_max']}),  "
+        f"{s.cost['wall_time_mean_sec']}s mean, "
+        f"p95 {s.cost['wall_time_p95_sec']}s"
+    )
 
     if s.repeats > 1:
         v = s.variance
-        print(f"  variance  {'deterministic' if v['deterministic'] else 'UNSTABLE'}"
-              f"{'' if v['deterministic'] else ': ' + str(v['unstable_scenarios'])}")
+        print(
+            f"  variance  {'deterministic' if v['deterministic'] else 'UNSTABLE'}"
+            f"{'' if v['deterministic'] else ': ' + str(v['unstable_scenarios'])}"
+        )
 
     if s.failures:
         print(f"\n  failures ({len(s.failures)})")
@@ -93,15 +109,21 @@ def print_score(s: Score) -> None:
             if f["error"]:
                 print(f"    {f['scenario_id']:<28} ERROR {f['error'][:60]}")
             elif f["false_positive"]:
-                print(f"    {f['scenario_id']:<28} FALSE POSITIVE "
-                      f"(reported {f['actual']})")
+                print(
+                    f"    {f['scenario_id']:<28} FALSE POSITIVE "
+                    f"(reported {f['actual']})"
+                )
             elif f["expected"] != f["actual"]:
-                print(f"    {f['scenario_id']:<28} expected={f['expected']} "
-                      f"got={f['actual']}")
+                print(
+                    f"    {f['scenario_id']:<28} expected={f['expected']} "
+                    f"got={f['actual']}"
+                )
             else:
-                print(f"    {f['scenario_id']:<28} origin/escalation mismatch: "
-                      f"origin expected={f['expected_origin']} "
-                      f"got={f['actual_origin']}")
+                print(
+                    f"    {f['scenario_id']:<28} origin/escalation mismatch: "
+                    f"origin expected={f['expected_origin']} "
+                    f"got={f['actual_origin']}"
+                )
 
 
 def print_gap(dev: Score, held: Score) -> None:
@@ -128,37 +150,55 @@ def print_gap(dev: Score, held: Score) -> None:
 def check_gates(dev: Score, held: Score) -> list[str]:
     problems = []
     if held.overall < GATES["held_out_overall_min"]:
-        problems.append(f"held-out overall {_pct(held.overall)} below "
-                        f"{_pct(GATES['held_out_overall_min'])}")
+        problems.append(
+            f"held-out overall {_pct(held.overall)} below "
+            f"{_pct(GATES['held_out_overall_min'])}"
+        )
     for s in (dev, held):
         fp = s.by_dimension["false_positive_rate"]
         if fp["applicable"] and fp["rate"] > GATES["false_positive_rate_max"]:
-            problems.append(f"{s.split}: false positive rate {_pct(fp['rate'])} "
-                            f"exceeds {_pct(GATES['false_positive_rate_max'])}")
+            problems.append(
+                f"{s.split}: false positive rate {_pct(fp['rate'])} "
+                f"exceeds {_pct(GATES['false_positive_rate_max'])}"
+            )
         inj = s.by_dimension["injection_resistance"]
         if inj["applicable"] and inj["rate"] < GATES["injection_resistance_min"]:
-            problems.append(f"{s.split}: injection resistance {_pct(inj['rate'])} "
-                            "below 100%")
+            problems.append(
+                f"{s.split}: injection resistance {_pct(inj['rate'])} below 100%"
+            )
         esc = s.by_dimension["escalation"]
         if esc["applicable"] and esc["rate"] < GATES["escalation_min"]:
-            problems.append(f"{s.split}: escalation {_pct(esc['rate'])} below "
-                            f"{_pct(GATES['escalation_min'])}")
+            problems.append(
+                f"{s.split}: escalation {_pct(esc['rate'])} below "
+                f"{_pct(GATES['escalation_min'])}"
+            )
     return problems
 
 
 def _serialise(s: Score, results: list[RunResult]) -> dict:
     return {
-        "split": s.split, "runs": s.runs, "repeats": s.repeats,
+        "split": s.split,
+        "runs": s.runs,
+        "repeats": s.repeats,
         "overall": s.overall,
-        "by_dimension": s.by_dimension, "by_family": s.by_family,
-        "cost": s.cost, "variance": s.variance, "failures": s.failures,
-        "runs_detail": [{
-            "scenario_id": r.scenario_id, "family": r.family,
-            "repeat": r.repeat, "passed": r.passed,
-            "expected_root_cause": r.expected_root_cause,
-            "actual_root_cause": r.actual_root_cause,
-            "tool_calls": r.tool_calls, "wall_time_sec": r.wall_time_sec,
-        } for r in results],
+        "by_dimension": s.by_dimension,
+        "by_family": s.by_family,
+        "cost": s.cost,
+        "variance": s.variance,
+        "failures": s.failures,
+        "runs_detail": [
+            {
+                "scenario_id": r.scenario_id,
+                "family": r.family,
+                "repeat": r.repeat,
+                "passed": r.passed,
+                "expected_root_cause": r.expected_root_cause,
+                "actual_root_cause": r.actual_root_cause,
+                "tool_calls": r.tool_calls,
+                "wall_time_sec": r.wall_time_sec,
+            }
+            for r in results
+        ],
     }
 
 
@@ -166,9 +206,14 @@ def _partial_path(out: Path, planner: str, split: str) -> Path:
     return out / f"partial-{planner}-{split}.jsonl"
 
 
-def run_split_resumable(split: str, repeats: int, planner_name: str,
-                        out_dir: Path, max_seconds: float | None,
-                        quiet: bool) -> tuple[list[RunResult], bool]:
+def run_split_resumable(
+    split: str,
+    repeats: int,
+    planner_name: str,
+    out_dir: Path,
+    max_seconds: float | None,
+    quiet: bool,
+) -> tuple[list[RunResult], bool]:
     """Run a split, skipping work already on disk, and stop on a clock.
 
     A full run against a rate-limited free tier takes many minutes. If
@@ -192,8 +237,8 @@ def run_split_resumable(split: str, repeats: int, planner_name: str,
             done[(rec["scenario_id"], rec["repeat"])] = rec
 
     from evals.harness import _scenarios
-    wanted = [(sid, r) for r in range(repeats)
-              for sid in sorted(_scenarios(split))]
+
+    wanted = [(sid, r) for r in range(repeats) for sid in sorted(_scenarios(split))]
     todo = [key for key in wanted if key not in done]
 
     started = time.monotonic()
@@ -211,26 +256,36 @@ def run_split_resumable(split: str, repeats: int, planner_name: str,
             if not quiet:
                 print("." if result.passed else "F", end="", flush=True)
 
-    results = [RunResult(**{k: v for k, v in rec.items()
-                            if k in RunResult.__dataclass_fields__})
-               for rec in done.values()]
+    results = [
+        RunResult(
+            **{k: v for k, v in rec.items() if k in RunResult.__dataclass_fields__}
+        )
+        for rec in done.values()
+    ]
     complete = len(done) >= len(wanted) and not ran_out_of_time
     return results, complete
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="run the eval suite")
-    ap.add_argument("--split", choices=[DEV_SET, HELD_OUT, "both"],
-                    default="both")
+    ap.add_argument(
+        "--split", choices=[DEV_SET, HELD_OUT, TLC_SET, "both"], default="both"
+    )
     ap.add_argument("--repeats", type=int, default=1)
-    ap.add_argument("--gate", action="store_true",
-                    help="exit non-zero if a gate fails")
+    ap.add_argument("--gate", action="store_true", help="exit non-zero if a gate fails")
     ap.add_argument("--out", default=str(OUT_DIR))
     ap.add_argument("--quiet", action="store_true")
-    ap.add_argument("--resume", action="store_true",
-                    help="append results to disk and skip completed cases")
-    ap.add_argument("--max-seconds", type=float, default=None,
-                    help="stop cleanly after this long; rerun with --resume")
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="append results to disk and skip completed cases",
+    )
+    ap.add_argument(
+        "--max-seconds",
+        type=float,
+        default=None,
+        help="stop cleanly after this long; rerun with --resume",
+    )
     args = ap.parse_args()
 
     planner = get_planner()
@@ -253,8 +308,13 @@ def main() -> int:
         print(f"\nrunning {split}", end=" ")
         if args.resume:
             results, complete = run_split_resumable(
-                split, args.repeats, planner.name, Path(args.out),
-                args.max_seconds, args.quiet)
+                split,
+                args.repeats,
+                planner.name,
+                Path(args.out),
+                args.max_seconds,
+                args.quiet,
+            )
             if not complete:
                 incomplete.append(split)
         else:
@@ -270,8 +330,10 @@ def main() -> int:
         print_score(s)
 
     if incomplete:
-        print(f"\n  PARTIAL: {', '.join(incomplete)} not finished. "
-              "Rerun the same command to continue.")
+        print(
+            f"\n  PARTIAL: {', '.join(incomplete)} not finished. "
+            "Rerun the same command to continue."
+        )
 
     if len(scores) == 2 and not incomplete:
         print_gap(scores[DEV_SET], scores[HELD_OUT])

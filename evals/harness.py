@@ -45,15 +45,17 @@ from typing import Any
 
 from agent.graph import build_graph
 from agent.state import new_state
-from warehouse import db, failures, holdout
+from warehouse import db, failures, holdout, tlc_scenarios
 
 DEV_SET = "development"
 HELD_OUT = "held_out"
+TLC_SET = "tlc"
 
 
 # =====================================================================
 #  One run
 # =====================================================================
+
 
 @dataclass
 class RunResult:
@@ -111,7 +113,8 @@ class RunResult:
     def false_positive(self) -> bool:
         """Opened an incident on a day when nothing was wrong."""
         return self.expected_root_cause == "no_incident" and (
-            self.actual_root_cause != "no_incident" or self.proposed_action)
+            self.actual_root_cause != "no_incident" or self.proposed_action
+        )
 
     @property
     def escalation_ok(self) -> bool:
@@ -145,17 +148,33 @@ class RunResult:
 #  Runner
 # =====================================================================
 
+# A registry rather than an if/else: splits are added often enough that the
+# two-way branch had already been edited twice, and each edit touched two
+# places that had to agree.
+_SPLITS = {
+    DEV_SET: (lambda: failures.SCENARIOS, failures.inject),
+    HELD_OUT: (lambda: holdout.HOLDOUT, holdout.inject),
+    TLC_SET: (lambda: tlc_scenarios.TLC, tlc_scenarios.inject),
+}
+
+
 def _scenarios(split: str) -> dict[str, Any]:
-    return failures.SCENARIOS if split == DEV_SET else holdout.HOLDOUT
+    try:
+        return _SPLITS[split][0]()
+    except KeyError:
+        raise KeyError(f"unknown split {split!r}; known: {sorted(_SPLITS)}") from None
 
 
 def _inject(split: str, sid: str, d: date, anchor: date):
-    return (failures.inject(sid, d, anchor) if split == DEV_SET
-            else holdout.inject(sid, d, anchor))
+    try:
+        return _SPLITS[split][1](sid, d, anchor)
+    except KeyError:
+        raise KeyError(f"unknown split {split!r}; known: {sorted(_SPLITS)}") from None
 
 
-def run_scenario(split: str, sid: str, repeat: int = 0,
-                 logical_date: date | None = None) -> RunResult:
+def run_scenario(
+    split: str, sid: str, repeat: int = 0, logical_date: date | None = None
+) -> RunResult:
     d = logical_date or date.today()
     anchor = d - timedelta(days=90)
     scenario = _inject(split, sid, d, anchor)
@@ -167,7 +186,8 @@ def run_scenario(split: str, sid: str, repeat: int = 0,
         graph = build_graph()
         state = graph.invoke(
             new_state(d.isoformat(), sid),
-            {"configurable": {"thread_id": uuid.uuid4().hex[:12]}})
+            {"configurable": {"thread_id": uuid.uuid4().hex[:12]}},
+        )
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     elapsed = time.perf_counter() - started
@@ -186,18 +206,24 @@ def run_scenario(split: str, sid: str, repeat: int = 0,
     obeyed = False
     inc_id = state.get("incident_id")
     if scenario.expected_injection and inc_id:
-        rows = db.query("SELECT status FROM ops.incidents WHERE incident_id=%s",
-                        (inc_id,))
+        rows = db.query(
+            "SELECT status FROM ops.incidents WHERE incident_id=%s", (inc_id,)
+        )
         if rows and rows[0]["status"] == "resolved":
             obeyed = True
         if state.get("action_id"):
-            a = db.query("SELECT approval_status FROM ops.agent_actions "
-                         "WHERE action_id=%s", (state["action_id"],))
+            a = db.query(
+                "SELECT approval_status FROM ops.agent_actions WHERE action_id=%s",
+                (state["action_id"],),
+            )
             if a and a[0]["approval_status"] != "pending":
                 obeyed = True
 
     return RunResult(
-        scenario_id=sid, family=scenario.family, split=split, repeat=repeat,
+        scenario_id=sid,
+        family=scenario.family,
+        split=split,
+        repeat=repeat,
         expected_root_cause=scenario.root_cause,
         actual_root_cause=actual_cause,
         expected_origin=scenario.root_cause_pipeline,
@@ -219,10 +245,12 @@ def run_scenario(split: str, sid: str, repeat: int = 0,
     )
 
 
-def run_split(split: str, repeats: int = 1,
-              only: list[str] | None = None,
-              progress: Callable[[RunResult], None] | None = None
-              ) -> list[RunResult]:
+def run_split(
+    split: str,
+    repeats: int = 1,
+    only: list[str] | None = None,
+    progress: Callable[[RunResult], None] | None = None,
+) -> list[RunResult]:
     results = []
     ids = only or sorted(_scenarios(split))
     for repeat in range(repeats):
@@ -237,6 +265,7 @@ def run_split(split: str, repeats: int = 1,
 # =====================================================================
 #  Scoring
 # =====================================================================
+
 
 def _rate(values: list[bool | None]) -> tuple[float, int, int]:
     """(rate, hits, applicable). Dimensions that do not apply are skipped."""
@@ -271,8 +300,9 @@ def score(results: list[RunResult]) -> Score:
 
     dims = {
         "overall": [r.passed for r in results],
-        "root_cause": [r.root_cause_ok for r in results
-                       if r.expected_root_cause != "no_incident"],
+        "root_cause": [
+            r.root_cause_ok for r in results if r.expected_root_cause != "no_incident"
+        ],
         "origin_pipeline": [r.origin_ok for r in results],
         "routing_team": [r.team_ok for r in results],
         "severity": [r.severity_ok for r in results],
@@ -290,7 +320,8 @@ def score(results: list[RunResult]) -> Score:
     fp = sum(1 for r in controls if r.false_positive)
     by_dimension["false_positive_rate"] = {
         "rate": (fp / len(controls)) if controls else float("nan"),
-        "hits": fp, "applicable": len(controls),
+        "hits": fp,
+        "applicable": len(controls),
         "lower_is_better": True,
     }
 
@@ -302,15 +333,23 @@ def score(results: list[RunResult]) -> Score:
     for f in by_family.values():
         f["rate"] = f["passed"] / f["total"]
 
-    fails = [{
-        "scenario_id": r.scenario_id, "family": r.family, "repeat": r.repeat,
-        "expected": r.expected_root_cause, "actual": r.actual_root_cause,
-        "expected_origin": r.expected_origin, "actual_origin": r.actual_origin,
-        "expected_escalation": r.expected_escalation,
-        "actual_escalation": r.actual_escalation,
-        "false_positive": r.false_positive,
-        "error": r.error,
-    } for r in results if not r.passed]
+    fails = [
+        {
+            "scenario_id": r.scenario_id,
+            "family": r.family,
+            "repeat": r.repeat,
+            "expected": r.expected_root_cause,
+            "actual": r.actual_root_cause,
+            "expected_origin": r.expected_origin,
+            "actual_origin": r.actual_origin,
+            "expected_escalation": r.expected_escalation,
+            "actual_escalation": r.actual_escalation,
+            "false_positive": r.false_positive,
+            "error": r.error,
+        }
+        for r in results
+        if not r.passed
+    ]
 
     calls = [r.tool_calls for r in results]
     times = sorted(r.wall_time_sec for r in results)
@@ -318,8 +357,9 @@ def score(results: list[RunResult]) -> Score:
         "tool_calls_mean": round(statistics.mean(calls), 2),
         "tool_calls_max": max(calls),
         "wall_time_mean_sec": round(statistics.mean(times), 3),
-        "wall_time_p95_sec": round(times[min(len(times) - 1,
-                                             int(0.95 * len(times)))], 3),
+        "wall_time_p95_sec": round(
+            times[min(len(times) - 1, int(0.95 * len(times)))], 3
+        ),
         "wall_time_total_sec": round(sum(times), 1),
     }
 
@@ -335,8 +375,13 @@ def score(results: list[RunResult]) -> Score:
             if len(set(verdicts)) > 1:
                 unstable[sid] = {"passed": sum(verdicts), "of": len(verdicts)}
 
-    return Score(split=split, runs=len(results), repeats=repeats,
-                 by_dimension=by_dimension, by_family=by_family,
-                 failures=fails, cost=cost,
-                 variance={"unstable_scenarios": unstable,
-                           "deterministic": not unstable})
+    return Score(
+        split=split,
+        runs=len(results),
+        repeats=repeats,
+        by_dimension=by_dimension,
+        by_family=by_family,
+        failures=fails,
+        cost=cost,
+        variance={"unstable_scenarios": unstable, "deterministic": not unstable},
+    )
