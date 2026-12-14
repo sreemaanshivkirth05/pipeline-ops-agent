@@ -331,10 +331,11 @@ PLANNER=anthropic ANTHROPIC_API_KEY=... make holdout
 Same build, same ten held-out scenarios, same tools. Only the component
 that makes decisions differs.
 
-| | Held-out | Per incident |
-|---|---|---|
-| `rules` (hand-written) | **80.0%** 8/10 | 0.36s |
-| `groq` gpt-oss-120b | **30.0%** 3/10 | 66.8s |
+| | Held-out | Per incident | Timed out |
+|---|---|---|---|
+| `rules` (hand-written) | **80.0%** 8/10 | 0.3s | 0 |
+| `groq` gpt-oss-120b | **30.0%** 3/10 | 66.8s | 0 |
+| `groq` qwen3.8-27b | **20.0%** 2/10 | 89.2s | **5** |
 
 The misses have a shape. The model answered
 `upstream_source_file_missing` on three unrelated scenarios — duplicate
@@ -347,7 +348,22 @@ evidence, it invented a plausible label instead.
 It also worked harder when it was wrong: **6.7 tool calls on incorrect
 answers against 2.8 on correct ones**.
 
-This is one model on one task at one point in time, not a claim about
+A second model, from a different family at a different scale, was added to
+check whether 30% was a quirk of one model. It was not — but it fails
+differently, which is the more useful finding.
+
+Half of qwen's failures are not wrong answers, they are **no answer**: five of
+ten scenarios exceeded the 180-second per-incident budget. The two it passed
+are the two controls, where the correct behaviour is to do nothing and it made
+zero tool calls. Every scenario that required actually investigating something
+either timed out or came back wrong.
+
+Worth noting against the temptation to judge a model by a demo: qwen diagnoses
+`upstream_cascade` correctly in two tool calls, which looks excellent. That
+scenario is in the development set. On the ten it has never seen, it scores
+2/10.
+
+This is two models on one task at one point in time, not a claim about
 language models in general. It is the comparison the rule baseline
 exists to make possible: either a model earns its cost on the hard and
 ambiguous cases, or you find that out before production rather than
