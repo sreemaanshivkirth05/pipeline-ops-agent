@@ -229,6 +229,7 @@ def run_split_resumable(
     max_seconds: float | None,
     quiet: bool,
     model: str | None = None,
+    only: list[str] | None = None,
 ) -> tuple[list[RunResult], bool]:
     """Run a split, skipping work already on disk, and stop on a clock.
 
@@ -254,7 +255,13 @@ def run_split_resumable(
 
     from evals.harness import _scenarios
 
-    wanted = [(sid, r) for r in range(repeats) for sid in sorted(_scenarios(split))]
+    ids = sorted(_scenarios(split))
+    if only:
+        unknown = [sid for sid in only if sid not in ids]
+        if unknown:
+            raise SystemExit(f"unknown scenario(s) for split {split!r}: {unknown}")
+        ids = [sid for sid in ids if sid in set(only)]
+    wanted = [(sid, r) for r in range(repeats) for sid in ids]
     todo = [key for key in wanted if key not in done]
 
     started = time.monotonic()
@@ -278,7 +285,11 @@ def run_split_resumable(
         )
         for rec in done.values()
     ]
-    complete = len(done) >= len(wanted) and not ran_out_of_time
+    full = [(sid, r) for r in range(repeats) for sid in sorted(_scenarios(split))]
+    # Judged against the whole split, not the filtered subset: a --only run
+    # that finished its two scenarios has not finished the split, and saying
+    # otherwise would let a partial file be scored as a complete result.
+    complete = all(key in done for key in full) and not ran_out_of_time
     return results, complete
 
 
@@ -291,6 +302,11 @@ def main() -> int:
     ap.add_argument("--gate", action="store_true", help="exit non-zero if a gate fails")
     ap.add_argument("--out", default=str(OUT_DIR))
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument(
+        "--only", nargs="+", metavar="SCENARIO",
+        help="run only these scenario ids (resumable runs still append to the "
+             "same file, so a split can be collected across several passes)",
+    )
     ap.add_argument(
         "--resume",
         action="store_true",
@@ -331,11 +347,14 @@ def main() -> int:
                 args.max_seconds,
                 args.quiet,
                 getattr(planner, "model", None),
+                args.only,
             )
             if not complete:
                 incomplete.append(split)
         else:
-            results = run_split(split, repeats=args.repeats, progress=tick)
+            results = run_split(
+                split, repeats=args.repeats, only=args.only, progress=tick
+            )
             complete = True
         print()
         if not results:

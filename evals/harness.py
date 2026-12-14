@@ -35,7 +35,9 @@ later comes from the model and not from flaky fixtures.
 
 from __future__ import annotations
 
+import os
 import statistics
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -46,6 +48,12 @@ from typing import Any
 from agent.graph import build_graph
 from agent.state import new_state
 from warehouse import db, failures, holdout, tlc_scenarios
+
+# Wall-clock budget for one incident. 180s is the point past which a triage
+# answer has stopped being useful; it is also comfortably above every run the
+# rule planner and gpt-oss-120b needed (their slowest held-out case was 135s),
+# so it separates models that are too slow from models that are merely slower.
+DEADLINE_SEC = float(os.environ.get("EVAL_DEADLINE_SEC", "180"))
 
 DEV_SET = "development"
 HELD_OUT = "held_out"
@@ -182,15 +190,39 @@ def run_scenario(
     started = time.perf_counter()
     error = None
     state: dict[str, Any] = {}
-    try:
-        graph = build_graph()
-        state = graph.invoke(
-            new_state(d.isoformat(), sid),
-            {"configurable": {"thread_id": uuid.uuid4().hex[:12]}},
-        )
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
+    box: dict[str, Any] = {}
+
+    def _invoke() -> None:
+        try:
+            graph = build_graph()
+            box["state"] = graph.invoke(
+                new_state(d.isoformat(), sid),
+                {"configurable": {"thread_id": uuid.uuid4().hex[:12]}},
+            )
+        except Exception as exc:
+            box["error"] = f"{type(exc).__name__}: {exc}"
+
+    # Run on a worker so a scenario cannot hang the whole split.
+    #
+    # The deadline is not a harness convenience, it is part of what is being
+    # measured. An on-call agent that takes four minutes on one incident has
+    # failed at the job whatever it eventually concludes, so exceeding the
+    # budget is recorded as a result rather than as a crashed run.
+    #
+    # A LangGraph invoke cannot be interrupted from outside, so a run that
+    # blows the deadline is abandoned on a daemon thread rather than cancelled.
+    # It stops when the process does. That is acceptable for an eval and would
+    # not be in a service, which is why this is here and not in agent/.
+    worker = threading.Thread(target=_invoke, daemon=True)
+    worker.start()
+    worker.join(DEADLINE_SEC)
     elapsed = time.perf_counter() - started
+
+    if worker.is_alive():
+        error = f"deadline exceeded: no answer within {DEADLINE_SEC:.0f}s"
+    else:
+        state = box.get("state") or {}
+        error = box.get("error")
 
     h = state.get("hypothesis") or {}
     outcome = state.get("outcome") or {}
