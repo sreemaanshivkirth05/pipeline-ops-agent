@@ -122,6 +122,39 @@ engine — see [Three planners](#three-planners).
 
 ---
 
+## Watch it live, and hold the gate
+
+```bash
+python -m ops.live --scenario upstream_cascade
+# then open http://127.0.0.1:8900
+```
+
+An operator console. Graph nodes stream in over SSE as they complete; at the
+proposal the run blocks and hands you the decision.
+
+The approval is real. It takes exactly the path `ops/approve.py` takes: the
+approver must exist and be active, `ops.approvers.max_risk` must cover the
+action's `risk_level`, and `ops.record_action_event` appends to the
+hash-chained log while re-checking authority **in SQL**. That last step is why
+the button cannot lie — if the console skipped its own check, the database
+would still refuse the event. Resuming the graph is not permission either:
+`node_execute` re-reads `approval_status`, so a forged resume signal wakes the
+graph into a refusal.
+
+The approver picker lists people of differing authority and marks the ones
+whose limit is too low, because the refusal is the thing worth seeing:
+
+```
+sofia.alvarez  max_risk=low   ->  REFUSED on a high-risk backfill
+priya.raman    max_risk=high  ->  approved, graph resumes, action executes
+```
+
+The refused attempt appends nothing to the event log, and both hash chains
+verify afterwards. There is no MCP tool for approving, here or anywhere — a
+test reads the tool registry and asserts it.
+
+---
+
 ## What one incident looks like
 
 ```
