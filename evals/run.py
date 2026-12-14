@@ -202,8 +202,23 @@ def _serialise(s: Score, results: list[RunResult]) -> dict:
     }
 
 
-def _partial_path(out: Path, planner: str, split: str) -> Path:
-    return out / f"partial-{planner}-{split}.jsonl"
+def _slug(text: str) -> str:
+    """A filename-safe tag. Model ids carry slashes and dots."""
+    return "".join(c if c.isalnum() or c in "-_" else "-" for c in text).strip("-")
+
+
+def _partial_path(out: Path, planner: str, split: str, model: str | None = None) -> Path:
+    """Where a resumable run accumulates its per-scenario results.
+
+    The model belongs in the name. Without it, every Groq model writes to
+    partial-groq-held_out.jsonl, so evaluating a second model silently
+    overwrites the first one's results -- and because the runner resumes from
+    whatever is on disk, a half-overwritten file would be read back as a
+    finished run and scored as a single coherent result. Two models' answers
+    averaged together, with nothing on screen to say so.
+    """
+    tag = f"{planner}-{_slug(model)}" if model else planner
+    return out / f"partial-{tag}-{split}.jsonl"
 
 
 def run_split_resumable(
@@ -213,6 +228,7 @@ def run_split_resumable(
     out_dir: Path,
     max_seconds: float | None,
     quiet: bool,
+    model: str | None = None,
 ) -> tuple[list[RunResult], bool]:
     """Run a split, skipping work already on disk, and stop on a clock.
 
@@ -226,7 +242,7 @@ def run_split_resumable(
     import dataclasses
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = _partial_path(out_dir, planner_name, split)
+    path = _partial_path(out_dir, planner_name, split, model)
 
     done: dict[tuple[str, int], dict] = {}
     if path.exists():
@@ -314,6 +330,7 @@ def main() -> int:
                 Path(args.out),
                 args.max_seconds,
                 args.quiet,
+                getattr(planner, "model", None),
             )
             if not complete:
                 incomplete.append(split)
@@ -340,9 +357,13 @@ def main() -> int:
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"eval-{planner.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+    tag = planner.name
+    model = getattr(planner, "model", None)
+    if model and model != "unset":
+        tag = f"{planner.name}-{_slug(model)}"
+    path = out / f"eval-{tag}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
     path.write_text(json.dumps(payload, indent=2, default=str))
-    latest = out / f"latest-{planner.name}.json"
+    latest = out / f"latest-{tag}.json"
     latest.write_text(json.dumps(payload, indent=2, default=str))
     print(f"\nreport: {path}")
 

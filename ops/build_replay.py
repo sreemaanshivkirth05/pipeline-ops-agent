@@ -61,13 +61,34 @@ def index_by_scenario(rows: list[dict]) -> dict[str, dict]:
     return {r["scenario_id"]: r for r in rows}
 
 
+def _find_results(tag: str) -> pathlib.Path | None:
+    """Locate a planner's held-out results, with or without a model suffix.
+
+    Result files are named partial-<planner>[-<model>]-held_out.jsonl. A bare
+    planner name resolves to its single model file when there is exactly one.
+    If several models have been evaluated the caller has to say which, because
+    silently picking one would make the comparison a coin toss.
+    """
+    exact = RESULTS_DIR / f"partial-{tag}-held_out.jsonl"
+    if exact.exists():
+        return exact
+    matches = sorted(RESULTS_DIR.glob(f"partial-{tag}-*-held_out.jsonl"))
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        names = "\n  ".join(m.name for m in matches)
+        stem = matches[0].name[len("partial-"):-len("-held_out.jsonl")]
+        raise SystemExit(
+            f"several result files match {tag!r}:\n  {names}\n"
+            f"Pass the full tag, e.g. --challenger {stem}"
+        )
+    return None
+
+
 def build_head_to_head(baseline: str, challenger: str) -> list[dict]:
-    base = index_by_scenario(
-        load_jsonl(RESULTS_DIR / f"partial-{baseline}-held_out.jsonl")
-    )
-    chal = index_by_scenario(
-        load_jsonl(RESULTS_DIR / f"partial-{challenger}-held_out.jsonl")
-    )
+    base_path, chal_path = _find_results(baseline), _find_results(challenger)
+    base = index_by_scenario(load_jsonl(base_path)) if base_path else {}
+    chal = index_by_scenario(load_jsonl(chal_path)) if chal_path else {}
     if not base or not chal:
         missing = [n for n, d in ((baseline, base), (challenger, chal)) if not d]
         raise SystemExit(
