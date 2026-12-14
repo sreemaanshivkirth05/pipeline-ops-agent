@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pipeline-ops-agent — operator console</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--dim:#8b949e;--faint:#6e7681;
+--fg:#c9d1d9;--bright:#f0f6fc;--blue:#58a6ff;--green:#3fb950;--amber:#d29922;--red:#f85149}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--fg);font:14.5px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{max-width:1080px;margin:0 auto;padding:0 20px 60px}
+header{border-bottom:1px solid #21262d;padding:26px 0 20px;margin-bottom:20px}
+h1{font-size:21px;font-weight:650;letter-spacing:-.3px;color:var(--bright)}
+.sub{color:var(--dim);font-size:13.5px;margin-top:5px;max-width:720px}
+.bar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;background:var(--panel);
+border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:16px}
+select,input[type=text]{background:#0d1117;color:var(--fg);border:1px solid var(--line);
+border-radius:7px;padding:7px 10px;font:inherit;font-size:13.5px;max-width:330px}
+button{background:#21262d;color:var(--fg);border:1px solid var(--line);border-radius:7px;
+padding:7px 15px;font:inherit;font-size:13.5px;cursor:pointer}
+button:hover:not(:disabled){background:#2d333b}
+button:disabled{opacity:.4;cursor:default}
+button.go{background:#1f6feb;border-color:#1f6feb;color:#fff;font-weight:550}
+button.go:hover:not(:disabled){background:#388bfd}
+button.ok{background:#238636;border-color:#238636;color:#fff;font-weight:550}
+button.no{background:#4a1f1d;border-color:#8b2c28;color:#ff9f9a}
+.grid{display:grid;grid-template-columns:1fr 340px;gap:16px;align-items:start}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.ph{padding:10px 14px;border-bottom:1px solid var(--line);font-size:11px;
+text-transform:uppercase;letter-spacing:.7px;color:var(--dim);font-weight:650}
+#feed{min-height:300px;max-height:62vh;overflow-y:auto}
+.ev{padding:10px 14px;border-bottom:1px solid #1c2128}
+.ev:last-child{border-bottom:none}
+.node{font-size:11px;text-transform:uppercase;letter-spacing:.6px;font-weight:650;color:var(--blue)}
+.node.stop{color:var(--amber)}.node.end{color:var(--green)}.node.err{color:var(--red)}
+.note{color:var(--dim);font-size:13px;margin-top:3px}
+.kv{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--faint);
+margin-top:5px;word-break:break-word}
+.idle{color:var(--faint);text-align:center;padding:60px 18px;font-size:13.5px}
+.body{padding:14px}
+.row{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid #1c2128;font-size:13px}
+.row:last-child{border-bottom:none}
+.row b{color:var(--dim);font-weight:500}
+.row span{font-family:ui-monospace,monospace;font-size:12.5px;text-align:right;color:var(--fg)}
+.pill{display:inline-block;font-size:10.5px;padding:1px 7px;border-radius:999px;border:1px solid}
+.p-pend{color:var(--amber);border-color:#9e6a03;background:#1c1711}
+.p-ok{color:var(--green);border-color:#238636;background:#0f2417}
+.p-no{color:var(--red);border-color:#8b2c28;background:#2a1414}
+.msg{margin-top:11px;padding:10px 12px;border-radius:7px;font-size:13px;display:none}
+.msg.show{display:block}
+.msg.bad{background:#2a1414;border:1px solid #8b2c28;color:#ff9f9a}
+.msg.good{background:#0f2417;border:1px solid #238636;color:#7ee787}
+.hint{color:var(--faint);font-size:12px;margin-top:9px;line-height:1.5}
+label{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.6px;
+color:var(--dim);margin:10px 0 4px;font-weight:650}
+select.full{max-width:100%;width:100%}
+.opt-low{color:var(--amber)}
+</style></head>
+<body><div class="wrap">
+
+<header>
+  <h1>Operator console</h1>
+  <p class="sub">Watch the agent triage a live incident, then decide whether its
+    proposed fix runs. The approval is real: it goes through
+    <span class="kv" style="display:inline">ops.approvers</span> and the
+    hash-chained event log, which re-checks authority in SQL. Pick an approver
+    whose limit is below the action's risk and the database turns them down.</p>
+</header>
+
+<div class="bar">
+  <select id="scenario"></select>
+  <button class="go" id="start">▶ Run incident</button>
+  <span class="kv" id="status">idle</span>
+</div>
+
+<div class="grid">
+  <div class="panel">
+    <div class="ph">Graph</div>
+    <div id="feed"><div class="idle">Pick a scenario and press <b>Run incident</b>.</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="ph">Decision</div>
+    <div class="body" id="decision">
+      <div class="idle" style="padding:30px 0">Nothing proposed yet.</div>
+    </div>
+  </div>
+</div>
+
+</div>
+<script>
+let RUN = null, ES = null, APPROVERS = [];
+const $ = id => document.getElementById(id);
+const esc = s => String(s??"").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+
+const LABEL = {triage:"Triage", investigate:"Investigate", hypothesise:"Diagnose",
+  delegate:"Delegate", assess_impact:"Blast radius", route:"Route", decide:"Decide",
+  propose:"Propose", escalate:"Escalate", close:"Close", execute:"Execute",
+  await_approval:"Await approval"};
+
+fetch("/api/bootstrap").then(r=>r.json()).then(d=>{
+  APPROVERS = d.approvers;
+  $("scenario").innerHTML = d.scenarios
+    .map(s=>`<option value="${esc(s.id)}">${esc(s.id)} — ${esc(s.title)}</option>`).join("");
+  const pre = new URLSearchParams(location.search).get("scenario");
+  if (pre) $("scenario").value = pre;
+});
+
+function add(html, cls){
+  const feed = $("feed");
+  if (feed.querySelector(".idle")) feed.innerHTML = "";
+  const el = document.createElement("div");
+  el.className = "ev" + (cls ? " " + cls : "");
+  el.innerHTML = html;
+  feed.appendChild(el);
+  feed.scrollTop = feed.scrollHeight;
+}
+
+$("start").onclick = async () => {
+  if (ES) ES.close();
+  $("feed").innerHTML = "";
+  $("decision").innerHTML = '<div class="idle" style="padding:30px 0">Running…</div>';
+  $("start").disabled = true;
+  $("status").textContent = "starting…";
+
+  const r = await fetch("/api/start", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({scenario: $("scenario").value})}).then(r=>r.json());
+  if (r.error){ $("status").textContent = r.error; $("start").disabled = false; return; }
+
+  RUN = r.run;
+  $("status").textContent = "thread " + r.thread_id;
+  ES = new EventSource("/api/events?run=" + RUN);
+  ES.onmessage = e => handle(JSON.parse(e.data));
+  ES.onerror = () => { $("status").textContent = "stream closed"; $("start").disabled = false; };
+};
+
+function handle(ev){
+  if (ev.kind === "scenario"){
+    add(`<div class="node">Incident</div>
+         <div class="note">${esc(ev.title)}</div>
+         <div class="kv">paged: ${esc(ev.paged || "nothing — silent")} ·
+         ground truth: ${esc(ev.expected_root_cause)} in ${esc(ev.expected_origin || "n/a")}</div>`);
+  }
+  else if (ev.kind === "node"){
+    const bits = Object.entries(ev.summary||{}).map(([k,v])=>`${esc(k)}=${esc(v)}`).join("  ");
+    add(`<div class="node">${esc(LABEL[ev.node]||ev.node)}</div>` +
+        (ev.notes||[]).map(n=>`<div class="note">· ${esc(n)}</div>`).join("") +
+        (bits ? `<div class="kv">${bits}</div>` : ""));
+  }
+  else if (ev.kind === "awaiting_approval"){
+    add(`<div class="node stop">Paused — waiting for a human</div>
+         <div class="note">Nothing has executed. There is no tool the agent can call to approve this.</div>`, "");
+    $("status").textContent = "awaiting approval";
+    renderDecision(ev.action);
+  }
+  else if (ev.kind === "done"){
+    add(`<div class="node end">Finished</div><div class="note">${esc(ev.outcome)}</div>`);
+    $("status").textContent = ev.outcome;
+    $("start").disabled = false;
+  }
+  else if (ev.kind === "error"){
+    add(`<div class="node err">Error</div><div class="note">${esc(ev.message)}</div>`);
+    $("start").disabled = false;
+  }
+  else if (ev.kind === "eof"){ if (ES) ES.close(); $("start").disabled = false; }
+}
+
+function renderDecision(a){
+  const RANK = {low:1, medium:2, high:3};
+  const need = RANK[a.risk_level] || 9;
+  const opts = APPROVERS.map(p => {
+    const weak = (RANK[p.max_risk]||0) < need;
+    return `<option value="${esc(p.username)}" class="${weak?"opt-low":""}">`+
+           `${esc(p.username)} — max_risk ${esc(p.max_risk)}${weak?"  (too low)":""}</option>`;
+  }).join("");
+
+  $("decision").innerHTML = `
+    <div class="row"><b>action</b><span>#${esc(a.action_id)}</span></div>
+    <div class="row"><b>type</b><span>${esc(a.action_type)}</span></div>
+    <div class="row"><b>risk</b><span>${esc(a.risk_level)}</span></div>
+    <div class="row"><b>reversible</b><span>${a.is_reversible}</span></div>
+    <div class="row"><b>status</b><span class="pill p-pend">${esc(a.approval_status)}</span></div>
+    <label for="who">Approve as</label>
+    <select id="who" class="full">${opts}</select>
+    <label for="note">Note (optional)</label>
+    <input type="text" id="note" placeholder="why you approved or rejected" style="width:100%">
+    <div style="display:flex;gap:8px;margin-top:12px">
+      <button class="ok" id="yes">Approve</button>
+      <button class="no" id="no">Reject</button>
+    </div>
+    <div class="msg" id="msg"></div>
+    <p class="hint">Entries marked <span class="opt-low">too low</span> have a
+      max_risk below this action's risk level. Choosing one is worth doing once:
+      the refusal comes from the database, not from this page.</p>`;
+
+  $("yes").onclick = () => decide(true);
+  $("no").onclick  = () => decide(false);
+}
+
+async function decide(approve){
+  const msg = $("msg");
+  $("yes").disabled = $("no").disabled = true;
+  const r = await fetch("/api/decide", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({run: RUN, approve, username: $("who").value, note: $("note").value})})
+    .then(r=>r.json());
+
+  if (r.refused){
+    msg.className = "msg show bad";
+    msg.textContent = "REFUSED — " + r.reason;
+    $("yes").disabled = $("no").disabled = false;
+    add(`<div class="node err">Approval refused</div><div class="note">${esc(r.reason)}</div>`);
+    return;
+  }
+  if (!r.ok){
+    msg.className = "msg show bad";
+    msg.textContent = r.error || "could not record the decision";
+    $("yes").disabled = $("no").disabled = false;
+    return;
+  }
+  msg.className = "msg show good";
+  msg.textContent = approve
+    ? "Approved and written to the event log. Resuming the graph."
+    : "Rejected. Nothing will execute.";
+  add(`<div class="node ${approve?"end":"err"}">${approve?"Approved":"Rejected"}</div>
+       <div class="note">by ${esc($("who").value)} · recorded in ops.action_events</div>`);
+}
+</script>
+</body></html>
