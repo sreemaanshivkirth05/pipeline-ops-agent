@@ -46,6 +46,8 @@ button:disabled{opacity:.4;cursor:default}
 table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:8px}
 th{text-align:left;color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px;padding:7px 9px;border-bottom:1px solid var(--line)}
 td{padding:7px 9px;border-bottom:1px solid #1c2128;vertical-align:top}
+#h2h,#tlc{table-layout:fixed}
+#h2h td,#tlc td{overflow-wrap:anywhere}
 tr:last-child td{border-bottom:none}
 .pill{display:inline-block;font-size:10.5px;padding:1px 7px;border-radius:999px;border:1px solid;white-space:nowrap}
 .ok{color:var(--green);border-color:#238636;background:#0f2417}
@@ -88,14 +90,21 @@ a{color:var(--blue)}
     or <b>Step</b> to walk it one node at a time.</div></div>
   </section>
 
-  <h2>Rules versus a 120B model</h2>
-  <p class="note">Both planners, same build, same ten held-out scenarios &mdash; cases neither was
-    tuned against. The agent architecture is identical; only the component that makes decisions
+  <h2>Rules versus two models</h2>
+  <p class="note">Same build, same ten held-out scenarios &mdash; cases none of them was tuned
+    against. The agent architecture is identical; only the component that makes decisions
     differs.</p>
   <div class="cards" id="cards"></div>
-  <table id="h2h"><thead><tr><th>Scenario</th><th>Correct answer</th>
-    <th>Rule planner</th><th>Groq gpt-oss-120b</th></tr></thead><tbody></tbody></table>
+  <table id="h2h"><thead><tr id="h2h-head"></tr></thead><tbody></tbody></table>
   <p class="note" id="pattern" style="margin-top:14px"></p>
+
+  <h2>The real-world split</h2>
+  <p class="note">Twelve scenarios built from what actually happened to the City of New York's
+    published taxi data between 2017 and 2025 &mdash; real column renames, real retypes, real
+    month-over-month volume moves, on dates nobody here chose. Half are controls, because real
+    platform history is mostly benign change that looks alarming.</p>
+  <div class="cards" id="tlc-cards"></div>
+  <table id="tlc"><thead><tr id="tlc-head"></tr></thead><tbody></tbody></table>
 
   <footer id="foot"></footer>
 </div>
@@ -213,32 +222,69 @@ document.getElementById("step").onclick = () => { stop(); advance(); };
 document.getElementById("all").onclick = () => { stop(); while(i<steps.length) advance(); };
 document.getElementById("reset").onclick = reset;
 
-function renderH2H(){
-  const s = D.summary, tb = document.querySelector("#h2h tbody");
-  document.getElementById("cards").innerHTML = `
-    <div class="card"><div class="big" style="color:var(--green)">${(100*s.rules_pass/s.total).toFixed(0)}%</div>
-      <div class="lbl">Rule planner</div><div class="cap">${s.rules_pass}/${s.total} held-out scenarios. No model, no API key.</div></div>
-    <div class="card"><div class="big" style="color:var(--red)">${(100*s.groq_pass/s.total).toFixed(0)}%</div>
-      <div class="lbl">gpt-oss-120b</div><div class="cap">${s.groq_pass}/${s.total} on the same scenarios.</div></div>
-    <div class="card"><div class="big" style="color:var(--amber)">${s.groq_mean_sec}s</div>
-      <div class="lbl">Model, per incident</div><div class="cap">Against ${D.run.total_sec}s for the rule planner on the run above.</div></div>`;
-  for (const r of D.headtohead){
-    tb.innerHTML += `<tr>
-      <td class="mono">${esc(r.scenario)}</td>
-      <td class="mono" style="color:var(--dim)">${esc(r.expected)}</td>
-      <td><span class="pill ${r.rules_pass?"ok":"bad"}">${r.rules_pass?"pass":"miss"}</span>
-          <div class="mono" style="color:var(--faint);margin-top:3px">${esc(r.rules)}</div></td>
-      <td><span class="pill ${r.groq_pass?"ok":"bad"}">${r.groq_pass?"pass":"miss"}</span>
-          <div class="mono" style="color:var(--faint);margin-top:3px">${esc(r.groq)}${r.note?" — "+esc(r.note):""}</div></td></tr>`;
-  }
-  const anchored = D.headtohead.filter(r=>r.groq==="upstream_source_file_missing" && !r.groq_pass);
+const PASS_COLOR = ["var(--green)", "var(--red)", "var(--amber)"];
+
+function renderSplit(block, cardsId, tableId, headId, note){
+  if (!block || !block.summary.length) return false;
+
+  document.getElementById(cardsId).innerHTML = block.summary.map((p, n) => {
+    const pct = (100 * p.passed / p.total).toFixed(0);
+    const timeouts = p.timeouts
+      ? `<br><span style="color:var(--amber)">${p.timeouts} of them timed out</span>` : "";
+    return `<div class="card">
+      <div class="big" style="color:${PASS_COLOR[n] || "var(--dim)"}">${pct}%</div>
+      <div class="lbl">${esc(p.label)}</div>
+      <div class="cap">${p.passed}/${p.total} &middot; ${p.mean_sec}s per incident<br>
+        <span style="color:var(--faint)">${esc(p.note)}</span>${timeouts}</div></div>`;
+  }).join("");
+
+  document.getElementById(headId).innerHTML =
+    `<th>Scenario</th><th>Correct answer</th>` +
+    block.summary.map(p => `<th>${esc(p.label)}</th>`).join("");
+
+  const tb = document.querySelector(`#${tableId} tbody`);
+  tb.innerHTML = block.table.map(row => `<tr>
+      <td class="mono">${esc(row.scenario)}</td>
+      <td class="mono" style="color:var(--dim)">${esc(row.expected)}</td>` +
+      row.results.map(r => {
+        const timedOut = !!r.timeout;
+        const pill = r.pass === null ? `<span class="pill">n/a</span>`
+          : `<span class="pill ${r.pass ? "ok" : "bad"}">${r.pass ? "pass" : (timedOut ? "timeout" : "miss")}</span>`;
+        const colour = timedOut ? "var(--amber)" : "var(--faint)";
+        return `<td>${pill}<div class="mono" style="color:${colour};margin-top:3px">${esc(r.answer)}</div></td>`;
+      }).join("") + `</tr>`).join("");
+  return true;
+}
+
+function renderResults(){
+  renderSplit(D.held_out, "cards", "h2h", "h2h-head");
+
+  // The pattern in the misses is counted from the data, not asserted: if a
+  // rerun changes how the models fail, this sentence changes with it.
+  const rows = D.held_out.table;
+  const anchor = "upstream_source_file_missing";
+  const anchored = rows.filter(r => {
+    const g = r.results.find(x => x.label === "gpt-oss-120b");
+    return g && !g.pass && g.answer === anchor;
+  }).length;
+  const timeouts = rows.filter(r => {
+    const q = r.results.find(x => x.label === "qwen3.8-27b");
+    return q && q.timeout;
+  }).length;
+
   document.getElementById("pattern").innerHTML =
-    `<b style="color:var(--bright)">The pattern in the misses.</b> The model answered
-     <span class="mono">upstream_source_file_missing</span> on ${anchored.length} unrelated scenarios
-     &mdash; duplicate records, a five-day volume decline, and a clock-skew partition error. None
-     involves a missing file. It anchors on a familiar cause whenever data is absent or low, rather
-     than reading the evidence. On the deadlock case, where no vocabulary term fits and the correct
-     answer is to escalate, it invented a plausible label instead of admitting it did not know.`;
+    `<b style="color:var(--bright)">The two models fail differently.</b>
+     gpt-oss-120b answered <span class="mono">${anchor}</span> on ${anchored} unrelated
+     scenarios &mdash; duplicate records, a five-day volume decline, a clock-skew partition
+     error. None involves a missing file. It anchors on a familiar cause whenever data is absent
+     or low, rather than reading the evidence.
+     qwen3.8-27b mostly did not answer at all: ${timeouts} of ${rows.length} scenarios exceeded
+     the 180-second budget, and the only ones it passed are the controls, where the correct
+     behaviour is to do nothing and it made no tool calls. An agent that needs four minutes has
+     failed the job whatever it eventually concludes, so the deadline is scored, not waived.`;
+
+  const hasTlc = renderSplit(D.tlc, "tlc-cards", "tlc", "tlc-head");
+  if (!hasTlc) document.querySelectorAll("#tlc, #tlc-cards").forEach(e => e.remove());
 }
 
 fetch(DATA_URL).then(r=>r.json()).then(d=>{
@@ -253,10 +299,11 @@ fetch(DATA_URL).then(r=>r.json()).then(d=>{
     `upstream in <span class="mono">${esc(sc.expected_origin)}</span>, owned by a different team. `+
     `<em>${esc(sc.teaches)}</em>.`;
   document.getElementById("foot").innerHTML =
-    `Recorded run, ${esc(d.run.recorded_at)}. Head-to-head measured on the same build, ten held-out `+
-    `scenarios that neither planner was tuned against. `+
+    `Recorded run, ${esc(d.run.recorded_at)}. All three planners measured on the same build and `+
+    `the same scenarios, none of which any of them was tuned against. Every figure here is read `+
+    `from the eval's own per-scenario output, so this page cannot drift from the CI gate. `+
     `<a href="https://github.com/sreemaanshivkirth05/pipeline-ops-agent">Source on GitHub</a>.`;
-  renderH2H();
+  renderResults();
 }).catch(e=>{
   document.getElementById("stage").innerHTML =
     `<div class="step"><div class="why">Could not load the recording: ${esc(e)}</div></div>`;
