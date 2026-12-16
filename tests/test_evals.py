@@ -14,7 +14,15 @@ and the generalisation gap is unmeasurable.
 
 from __future__ import annotations
 
-from evals.harness import DEV_SET, HELD_OUT, RunResult, run_scenario, run_split, score
+from evals.harness import (
+    DEV_SET,
+    HELD_OUT,
+    TLC_SET,
+    RunResult,
+    run_scenario,
+    run_split,
+    score,
+)
 from evals.run import GATES, check_gates
 from warehouse import failures, holdout
 
@@ -168,8 +176,35 @@ def test_a_false_positive_fails_the_gate_despite_high_accuracy():
                            actual_root_cause="source_volume_anomaly",
                            expected_severity="none")])
     held = score([_result(split=HELD_OUT) for _ in range(10)])
-    problems = check_gates(dev, held)
+    problems = check_gates({DEV_SET: dev, HELD_OUT: held})
     assert any("false positive" in p for p in problems)
+
+
+def test_the_gate_checks_every_split_it_is_given():
+    """A split present in the results must be checked, not skipped.
+
+    check_gates used to take two positional splits and the call site guarded
+    it with len(scores) == 2, so running a third split skipped the gate
+    entirely -- it passed by doing nothing.
+    """
+    clean = score([_result(split=HELD_OUT) for _ in range(10)])
+    dirty = score([_result(split=TLC_SET) for _ in range(9)]
+                  + [_result(split=TLC_SET,
+                             expected_root_cause="no_incident",
+                             actual_root_cause="source_volume_anomaly",
+                             expected_severity="none")])
+    problems = check_gates({HELD_OUT: clean, TLC_SET: dirty})
+    assert any("false positive" in p for p in problems), (
+        "a third split's failure was not reported by the gate"
+    )
+
+
+def test_development_overall_is_deliberately_not_gated():
+    """Gating the split the planner was tuned on would gate on memorisation."""
+    from evals.run import OVERALL_MINIMUMS
+
+    assert DEV_SET not in OVERALL_MINIMUMS
+    assert HELD_OUT in OVERALL_MINIMUMS and TLC_SET in OVERALL_MINIMUMS
 
 
 # =====================================================================
