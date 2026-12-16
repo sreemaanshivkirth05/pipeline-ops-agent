@@ -77,7 +77,7 @@ jobs:
       # bugs that matter most: order-dependent fixtures and unstable
       # ranking. Both were found this way during development.
       - name: Eval gate
-        run: python -m evals.run --repeats 3 --gate
+        run: python -m evals.run --split all --repeats 3 --gate
 
       - name: Upload eval report
         if: always()
