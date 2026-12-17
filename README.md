@@ -7,14 +7,54 @@ must approve before anything runs.**
 Built on **LangGraph**, **MCP** and **A2A**, with an evaluation harness
 that reports a held-out score instead of a flattering one.
 
+---
+
+### In plain terms
+
+A company's data moves through a chain of automated jobs: one copies
+orders from the shop, the next cleans them, the next builds the report
+the finance team opens in the morning. Here there are **120 such jobs**,
+and they depend on each other like dominoes.
+
+When the morning report is empty, the alarm goes off on *the report* —
+but the report is fine. Something broke three dominoes back, in a job
+owned by a different team. A human on call has to work backwards
+through the chain at 3 a.m. to find it.
+
+**This project is an AI agent that does that working-backwards.** It
+looks at all 120 jobs, decides which problem actually matters, traces
+the chain to the job that really broke, works out which dashboards and
+customers are affected, and writes up a suggested fix.
+
+Then it stops and waits for a person to say yes. **It is not allowed to
+fix anything itself** — and that restriction is enforced by the
+database, not by politely asking the AI to behave.
+
+The other half of the project is the part most AI demos skip: a way to
+**measure whether it is actually any good**, on problems it was never
+shown.
+
+| Term | Meaning here |
+|---|---|
+| **Pipeline** | One automated job that moves or transforms data |
+| **Held-out score** | Its score on problems it was never tuned on — the honest one |
+| **LangGraph** | The library that runs the agent's steps in order |
+| **MCP / A2A** | Open standards for how an AI calls tools, and how two AI services talk |
+
+---
+
+### The numbers
+
 | Split | Score | What it measures |
 |---|---|---|
 | Development | 100.0% | 25 scenarios the planner was tuned on |
 | **Held out** | **80.0%** | 10 scenarios it has never seen |
 | Real world | 83.3% | 12 scenarios from published NYC TLC data |
 
-> **Quote the held-out number.** The development figure only says the
-> pipeline runs end to end. Why that distinction is the whole point:
+> **Quote the held-out number.** 100% on the development set only proves
+> the machinery runs — those are the cases the rules were written
+> against. The score that means something is the one on problems the
+> agent has never seen. Why that gap is the whole point:
 > [Evaluation](#evaluation).
 
 **[▶ Watch a recorded run](https://claude.ai/artifact/VAWYev1FiGDGa98rAZuKSF)** —
@@ -24,6 +64,8 @@ same scenarios.
 ---
 
 ## Contents
+
+- [In plain terms](#in-plain-terms)
 
 - [What it does](#what-it-does)
 - [Quickstart](#quickstart)
@@ -43,19 +85,20 @@ same scenarios.
 
 Given a platform where something has gone wrong, the agent:
 
-| Step | What happens |
-|---|---|
-| **Triage** | Ranks 120 pipelines by SLA tier and business impact — not by how loudly they failed |
-| **Investigate** | Walks the dependency graph with read-only tools, under a call budget |
-| **Diagnose** | Names a root cause from a closed vocabulary, or admits it cannot |
-| **Assess impact** | Finds the dashboards, models and external consumers affected |
-| **Route** | Picks the owning team and on-call engineer, time-of-day aware |
-| **Propose** | Writes a `pending` action — **and stops** |
+| Step | In plain terms | Technically |
+|---|---|---|
+| **Triage** | Which problem actually matters right now? | Ranks 120 pipelines by SLA tier and downstream business impact, not by how loudly they failed |
+| **Investigate** | Gather evidence, without changing anything | Walks the dependency graph using read-only tools only, under a call budget |
+| **Diagnose** | Name the cause — or admit it cannot | Picks from a closed vocabulary; `insufficient_evidence` is a valid answer |
+| **Assess impact** | Who is hurt by this? | Finds affected dashboards, ML models and external customers |
+| **Route** | Who should be woken up? | Owning team and on-call engineer, aware of the time of day |
+| **Propose** | Write up a fix — **and stop** | Inserts a `pending` action; nothing has changed yet |
 
-The last row is the important one. The agent cannot approve its own
-work: there is no approval tool, no graph edge from `decide` to
-`execute`, and the execute node re-reads approval state from the
-database before acting.
+**The last row is the point of the project.** The agent cannot approve
+its own work. There is no approval tool for it to call, no path through
+the graph from "decide" to "execute", and the execute step re-checks
+with the database before doing anything. Three separate locks, each
+tested — see [How it works](#how-it-works).
 
 ---
 
