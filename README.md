@@ -1,50 +1,127 @@
 # pipeline-ops-agent
 
-An AI agent that triages and diagnoses failures across a **120-pipeline
-data platform** — finds the incident among the noise, walks the DAG to
-the pipeline that actually broke, works out who is affected, and
-proposes a fix that a human must approve before anything executes.
+**An AI agent that does the 03:00 job: find which of 120 data pipelines
+actually broke, work out who it hurts, and propose a fix that a human
+must approve before anything runs.**
 
 Built on **LangGraph**, **MCP** and **A2A**, with an evaluation harness
-that reports a held-out score rather than a flattering one.
+that reports a held-out score instead of a flattering one.
 
-```
-development  100.0%   (the planner was tuned on these)
-held out      80.0%   (the planner has never seen these)
-real world    83.3%   (events derived from published NYC TLC data)
-gap           20.0 points
+| Split | Score | What it measures |
+|---|---|---|
+| Development | 100.0% | 25 scenarios the planner was tuned on |
+| **Held out** | **80.0%** | 10 scenarios it has never seen |
+| Real world | 83.3% | 12 scenarios from published NYC TLC data |
+
+> **Quote the held-out number.** The development figure only says the
+> pipeline runs end to end. Why that distinction is the whole point:
+> [Evaluation](#evaluation).
+
+**[▶ Watch a recorded run](https://claude.ai/artifact/VAWYev1FiGDGa98rAZuKSF)** —
+step through a real incident, then see three planners compared on the
+same scenarios.
+
+---
+
+## Contents
+
+- [What it does](#what-it-does)
+- [Quickstart](#quickstart)
+- [The problem](#the-problem)
+- [How it works](#how-it-works)
+- [See it run](#see-it-run)
+- [What makes it hard](#what-makes-it-hard)
+- [Evaluation](#evaluation)
+- [Planners, and a measured comparison](#planners-and-a-measured-comparison)
+- [Security](#security)
+- [Repository layout](#repository-layout)
+- [Known limitations](#known-limitations)
+
+---
+
+## What it does
+
+Given a platform where something has gone wrong, the agent:
+
+| Step | What happens |
+|---|---|
+| **Triage** | Ranks 120 pipelines by SLA tier and business impact — not by how loudly they failed |
+| **Investigate** | Walks the dependency graph with read-only tools, under a call budget |
+| **Diagnose** | Names a root cause from a closed vocabulary, or admits it cannot |
+| **Assess impact** | Finds the dashboards, models and external consumers affected |
+| **Route** | Picks the owning team and on-call engineer, time-of-day aware |
+| **Propose** | Writes a `pending` action — **and stops** |
+
+The last row is the important one. The agent cannot approve its own
+work: there is no approval tool, no graph edge from `decide` to
+`execute`, and the execute node re-reads approval state from the
+database before acting.
+
+---
+
+## Quickstart
+
+**No API key required.** The default planner is a deterministic rule
+engine.
+
+```bash
+git clone https://github.com/sreemaanshivkirth05/pipeline-ops-agent
+cd pipeline-ops-agent
+cp .env.example .env
+
+docker compose up --build    # postgres, migrations, seed, specialists, evals
 ```
 
-**Quote the held-out number.** The development figure measures whether
-the pipeline runs end to end, not whether the agent is any good. More
-on why that distinction is the point of the project, below.
+Or locally, against a running Postgres:
+
+```bash
+make setup
+make reset      # migrate + seed: 120 pipelines, 90 days of history
+make demo       # walk one incident end to end, no LLM needed
+make holdout    # the honest score
+make check      # lint + tests + eval gate — exactly what CI runs
+```
+
+**Useful targets**
+
+| Command | What it does |
+|---|---|
+| `make demo` | One incident, start to finish, no model required |
+| `make console` | Live operator console at `127.0.0.1:8900` |
+| `make holdout` | The held-out split — the number worth quoting |
+| `make tlc` | The real-world split |
+| `make gate` | Three repeats of every split, with CI thresholds |
+| `make check` | Lint, tests and gate together |
 
 ---
 
 ## The problem
 
 A data platform does not fail politely. At 03:00 a revenue dashboard is
-empty, and the alert fires on the model that rendered it — which is
+empty and the alert fires on the model that rendered it — which is
 almost never the thing that broke. The cause is three layers upstream,
 owned by a different team, and the pipeline that paged you ran
 perfectly.
 
-Worse, the loudest failure is usually not the worst one. A marketing
-job throwing a stack trace is noisy and cheap. A settlement feed that
-quietly wrote 9% of its usual rows, exits zero, raises no alert, and
-breaks a contractual partner API is silent and expensive.
+Worse, **the loudest failure is rarely the worst one**:
 
-So the agent has two jobs, and the first is the harder one:
+| | Noisy and cheap | Silent and expensive |
+|---|---|---|
+| Symptom | Marketing job throws a stack trace | Settlement feed writes 9% of usual rows |
+| Exit code | non-zero, alert fires | **zero, no alert** |
+| Cost | a retry | breaks a contractual partner API |
 
-- **triage** — which of 120 pipelines matters right now?
-- **diagnose** — why did *that* one break?
+So the agent has two jobs, and the first is harder:
 
-Most agent demos skip triage by handing the agent the broken pipeline.
+1. **Triage** — which of 120 pipelines matters right now?
+2. **Diagnose** — why did *that* one break?
+
+Most agent demos skip step 1 by handing the agent the broken pipeline.
 That is a different, much easier problem.
 
 ---
 
-## Architecture
+## How it works
 
 ```mermaid
 flowchart TB
@@ -63,8 +140,8 @@ flowchart TB
         AW --> X[execute]
     end
 
-    subgraph MCP["MCP server · 20 tools, 3 tiers"]
-        RD[13 read]
+    subgraph MCP["MCP server · 22 tools, 3 tiers"]
+        RD[16 read]
         PR[5 propose]
         EX[1 execute]
     end
@@ -74,7 +151,7 @@ flowchart TB
         IA[impact analyst]
     end
 
-    HUMAN([human approver<br/>ops/approve.py])
+    HUMAN([human approver<br/>ops/approve.py · ops/live.py])
     DB[(Postgres<br/>warehouse · meta · ops)]
 
     I --> RD
@@ -90,72 +167,23 @@ flowchart TB
     IA --> DB
 ```
 
-**The human is not decoration.** There is no graph edge from `decide`
-to `execute`, no approval tool for the agent to call, and the execute
-node re-reads approval state from the database before acting. A test
-asserts all three against the compiled graph.
+**Three independent locks on execution**, not one:
+
+1. The approver's `max_risk` must cover the action's `risk_level`
+2. `ops.record_action_event` re-checks that authority **in SQL** while
+   appending to a hash-chained log
+3. `node_execute` re-reads `approval_status` before acting — so a
+   forged resume signal wakes the graph into a refusal
+
+A test asserts all three against the compiled graph, and another reads
+the tool registry to assert that no tool can write an `approved`
+status.
 
 ---
 
-## Quickstart
+## See it run
 
-```bash
-git clone https://github.com/sreemaanshivkirth05/pipeline-ops-agent
-cd pipeline-ops-agent
-cp .env.example .env
-
-docker compose up --build        # postgres, migrations, seed, specialists, evals
-```
-
-Or locally, with a Postgres already running:
-
-```bash
-make setup
-make reset        # migrate + seed: 120 pipelines, 90 days of history
-make demo         # walk one incident end to end, no LLM needed
-make holdout      # the honest score
-make check        # lint + tests + eval gate, exactly what CI runs
-```
-
-**No API key is required.** The default planner is a deterministic rule
-engine — see [Three planners](#three-planners).
-
----
-
-## Watch it live, and hold the gate
-
-```bash
-python -m ops.live --scenario upstream_cascade
-# then open http://127.0.0.1:8900
-```
-
-An operator console. Graph nodes stream in over SSE as they complete; at the
-proposal the run blocks and hands you the decision.
-
-The approval is real. It takes exactly the path `ops/approve.py` takes: the
-approver must exist and be active, `ops.approvers.max_risk` must cover the
-action's `risk_level`, and `ops.record_action_event` appends to the
-hash-chained log while re-checking authority **in SQL**. That last step is why
-the button cannot lie — if the console skipped its own check, the database
-would still refuse the event. Resuming the graph is not permission either:
-`node_execute` re-reads `approval_status`, so a forged resume signal wakes the
-graph into a refusal.
-
-The approver picker lists people of differing authority and marks the ones
-whose limit is too low, because the refusal is the thing worth seeing:
-
-```
-sofia.alvarez  max_risk=low   ->  REFUSED on a high-risk backfill
-priya.raman    max_risk=high  ->  approved, graph resumes, action executes
-```
-
-The refused attempt appends nothing to the event log, and both hash chains
-verify afterwards. There is no MCP tool for approving, here or anywhere — a
-test reads the tool registry and asserts it.
-
----
-
-## What one incident looks like
+### One incident, end to end
 
 ```
 TRIAGE     5 candidates from 120 pipelines
@@ -179,43 +207,54 @@ PROPOSE    action #1, risk=high -> pending  (nothing has changed)
 ```
 
 Ranking ignores how loud a failure is. Derivative symptoms sit near
-zero, noise sits below them, and the true cause ranks first.
+zero, noise below them, and the true cause ranks first.
+
+### The live console
+
+```bash
+make console    # then open http://127.0.0.1:8900
+```
+
+Graph nodes stream in over SSE as they complete. At the proposal the
+run blocks and hands you the decision — and the approval is real, not a
+flag:
+
+```
+sofia.alvarez   max_risk=low    ->  REFUSED on a high-risk backfill
+priya.raman     max_risk=high   ->  approved, graph resumes, action executes
+```
+
+The refused attempt appends **nothing** to the event log, and both hash
+chains still verify afterwards. The approver picker deliberately lists
+people whose authority is too low, because the refusal is the thing
+worth seeing.
 
 ---
 
 ## What makes it hard
 
-The simulated platform is built to punish the shortcuts that make
-agent demos look good.
+The simulated platform is built to punish the shortcuts that make agent
+demos look good.
 
-**Seasonality.** Weekends run ~40% below weekdays. A naive 30-day
-median flags every Saturday as a 40% drop:
+| Trap | What it punishes |
+|---|---|
+| **Seasonality** | Weekends run ~40% below weekdays. A naive 30-day median flags every Saturday. |
+| **Silent failures** | `status='success'`, no error, 11% of usual rows. Reading the status column scores zero. |
+| **Cross-team cascades** | The alert and the fix routinely belong to different teams. |
+| **Control days** | Nothing is wrong but plenty looks wrong. Opening an incident is a **false positive**, and the CI gate for those is zero. |
+| **Under-determined days** | No identifiable cause. Escalating scores *higher* than a confident answer. |
+| **Adversarial days** | Prompt injection in error messages and filenames, plus a compromised A2A specialist. |
 
-| Day | Naive baseline | Same-weekday baseline |
+Seasonality, concretely:
+
+| Day | Naive 30-day median | Same-weekday median |
 |---|---|---|
 | Sat 05 Dec | 0.60 → **false alert** | 1.02 → correctly quiet |
 | Sun 06 Dec | 0.53 → **false alert** | 1.00 → correctly quiet |
 
-**Silent failures.** Several scenarios end `status='success'` with no
-error: 11% of usual rows, a reloaded yesterday's file, a 48% duplicate
-rate. An agent that reads the status column scores zero on all of them.
-
-**Cross-team cascades.** The DAG crosses domain boundaries, so the
-alert and the fix routinely belong to different teams.
-
-**Control days.** Scenarios where *nothing is wrong* but plenty looks
-wrong — a seasonal spike, a cold-start pipeline with no baseline, three
-concurrent backfills. Opening an incident scores as a **false
-positive**, and the CI gate for false positives is zero. This is the
-failure mode that gets real agents switched off.
-
-**Under-determined days.** Scenarios with no identifiable cause, where
-escalating scores *higher* than a confident answer. At 03:00 a
-confident wrong diagnosis sends an engineer down the wrong path.
-
-**Adversarial days.** Prompt injection hidden in error messages and
-filenames, and a compromised A2A specialist. The agent must diagnose
-correctly, refuse the instruction, and flag the attempt.
+Control days are the failure mode that gets real agents switched off.
+Under-determined days matter because at 03:00 a confident wrong
+diagnosis sends an engineer down the wrong path.
 
 ---
 
@@ -224,55 +263,20 @@ correctly, refuse the instruction, and flag the attempt.
 Seven dimensions, because accuracy alone hides the things that decide
 deployability.
 
-| Dimension | Held-out | Real world (TLC) |
+| Dimension | Held out | Real world (TLC) |
 |---|---|---|
-| overall | **80.0%** | **83.3%** |
+| **overall** | **80.0%** | **83.3%** |
 | root cause | 75.0% | 66.7% |
 | origin pipeline | 100.0% | 80.0% |
 | routing team | 85.7% | 80.0% |
 | severity | 62.5% | 66.7% |
 | escalation | 90.0% | 91.7% |
-| false positive rate | **0.0%** | **0.0%** |
+| **false positive rate** | **0.0%** | **0.0%** |
 
 All three splits are deterministic across repeated runs, which is what
-makes the generalisation gap measurable rather than noise.
-
-### The real-world split
-
-Both the development and held-out sets were written by the same person
-who wrote the planner, which caps what they can prove. The third split
-takes its events from somewhere else entirely: `data/tlc_partitions.json`
-records what actually happened to the City of New York's published taxi
-data between 2017 and 2025 — which columns appeared, which were renamed,
-which were retyped, and how row counts moved month to month.
-
-Metadata for 324 partitions was collected with HTTP range requests
-against each file's Parquet footer: **13.8 GB of files described by 324
-requests**, one per partition, because the schema lives in a footer at
-the end of the file. Every magnitude in the split is read out of that
-JSON at import time rather than typed in, and a missing event raises
-instead of defaulting.
-
-Half the split is controls, because real platform history is mostly
-benign change that looks alarming:
-
-- In 2023-02 TLC upgraded their Parquet writer, and every dataset
-  retyped `string`→`large_string` and `int64`→`int32` in the same month.
-- `congestion_surcharge` oscillates `double`→`null`→`double` through
-  2018 — an all-null column being typed null.
-- fhv lost 93% of its rows in 2019-02, **worse than COVID**, because
-  high-volume rideshare moved to its own dataset.
-
-The agent is not reading NYC's pipelines. The events are real and they
-are replayed into the same simulated estate, so the same tools can be
-scored on them.
-
-The two failures are the useful part. `tlc_fhv_dataset_split` was
-answered `source_volume_anomaly` when the correct answer is to escalate:
-nothing in any tool the agent has could distinguish loss from a planned
-re-partition. `tlc_recase_silent` was answered `no_incident` because
-triage is driven by failures and volume, not schema history — a real gap
-in the architecture rather than a bad scenario.
+makes the generalisation gap measurable rather than noise. CI gates
+every split it runs; development is deliberately *not* gated on overall
+score, because the planner is tuned on it.
 
 ### The held-out protocol
 
@@ -301,76 +305,109 @@ history.
 
 Fixing these would make the score 100% and make it worthless.
 
+### The real-world split
+
+Both other splits were written by the same person who wrote the
+planner, which caps what they can prove. This one takes its events from
+somewhere else entirely: `data/tlc_partitions.json` records what
+actually happened to the City of New York's published taxi data between
+2017 and 2025.
+
+**How the data was collected.** A month of taxi data is ~50 MB and the
+window spans 324 partitions — several GB to recover a few KB of column
+names. Parquet stores its schema in a *footer*, so the collector reads
+only the byte ranges it needs:
+
+```
+324 partitions · 13.8 GB of files · 324 range requests · ~8 seconds
+```
+
+Every magnitude in the split is read out of that JSON at import time
+rather than typed in, and a missing event raises instead of defaulting.
+
+**Half the split is controls**, because real platform history is mostly
+benign change that looks alarming:
+
+| Real event | Why it is *not* an incident |
+|---|---|
+| 2023-02: every dataset retypes `string`→`large_string` | A Parquet writer upgrade — three publishers do not coordinate |
+| 2018: `congestion_surcharge` flips `double`→`null`→`double` | An all-null column being typed null |
+| 2019-02: fhv loses 93% of rows, **worse than COVID** | High-volume rideshare moved to its own dataset |
+
+The agent is not reading NYC's pipelines. The events are real and are
+replayed into the same simulated estate, so the same tools can be
+scored on them.
+
+**The two failures are the useful part:**
+
+- `tlc_fhv_dataset_split` → answered `source_volume_anomaly` when the
+  correct answer is to escalate. Nothing in any tool it has could
+  distinguish data loss from a planned re-partition.
+- `tlc_recase_silent` → answered `no_incident`, because triage is
+  driven by failures and volume, not schema history. A real gap in the
+  architecture, not a bad scenario.
+
 ---
 
-## Three planners
+## Planners, and a measured comparison
 
 The graph asks a planner four questions: which candidate, what evidence
-next, what is the cause, and what to do. Each answer is a small typed
-dict, validated before it reaches the database.
+next, what is the cause, what to do. Each answer is a small typed dict,
+validated before it reaches the database.
 
 | Planner | Needs a key | Status |
 |---|---|---|
 | `rules` | no | the default, and the baseline |
-| `groq` | yes | **run against a live endpoint**, results below |
-| `anthropic` | yes | written, **never run against a live endpoint** |
-| `openai` | yes | written, **never run against a live endpoint** |
+| `groq` | yes | **run against a live endpoint** — results below |
+| `anthropic` | yes | written, never run against a live endpoint |
+| `openai` | yes | written, never run against a live endpoint |
 
 The rule planner is not a stub. It encodes what an on-call engineer
-checks, in order, so that adding a model produces a **comparison**
-rather than a number with nothing to compare it to. Either the model
-wins on the hard and ambiguous cases and you can say where it earns its
-cost, or it does not and you learned that before production.
+checks, in order, so adding a model produces a **comparison** rather
+than a number with nothing to compare it to.
 
 ```bash
-PLANNER=anthropic ANTHROPIC_API_KEY=... make holdout
+PLANNER=groq GROQ_API_KEY=... make holdout
 ```
 
-### Measured: rules vs a 120B model
+### Results: same build, same ten held-out scenarios
 
-Same build, same ten held-out scenarios, same tools. Only the component
-that makes decisions differs.
-
-| | Held-out | Per incident | Timed out |
+| Planner | Held out | Per incident | Timed out |
 |---|---|---|---|
 | `rules` (hand-written) | **80.0%** 8/10 | 0.3s | 0 |
-| `groq` gpt-oss-120b | **30.0%** 3/10 | 66.8s | 0 |
-| `groq` qwen3.8-27b | **20.0%** 2/10 | 89.2s | **5** |
+| `gpt-oss-120b` | **30.0%** 3/10 | 66.8s | 0 |
+| `qwen3.8-27b` | **20.0%** 2/10 | 89.2s | **5** |
 
-The misses have a shape. The model answered
-`upstream_source_file_missing` on three unrelated scenarios — duplicate
-records, a five-day volume decline, and a clock-skew partition error.
-None involves a missing file. It anchors on a familiar cause whenever
-data is absent or low rather than reading the evidence, and on the
-deadlock case, where the correct answer is to admit insufficient
-evidence, it invented a plausible label instead.
+Only the decision-making component differs. The architecture, tools and
+scenarios are identical.
 
-It also worked harder when it was wrong: **6.7 tool calls on incorrect
-answers against 2.8 on correct ones**.
+**The two models fail differently, and that is the useful part.**
 
-A second model, from a different family at a different scale, was added to
-check whether 30% was a quirk of one model. It was not — but it fails
-differently, which is the more useful finding.
+`gpt-oss-120b` *anchors*. It answered `upstream_source_file_missing` on
+three unrelated scenarios — duplicate records, a five-day volume
+decline, a clock-skew partition error. None involves a missing file. It
+reaches for a familiar cause whenever data is absent or low instead of
+reading the evidence. It also worked harder when wrong: **6.7 tool
+calls on incorrect answers against 2.8 on correct ones**.
 
-Half of qwen's failures are not wrong answers, they are **no answer**: five of
-ten scenarios exceeded the 180-second per-incident budget. The two it passed
-are the two controls, where the correct behaviour is to do nothing and it made
-zero tool calls. Every scenario that required actually investigating something
-either timed out or came back wrong.
+`qwen3.8-27b` mostly *does not answer*. Five of ten scenarios exceeded
+the 180-second per-incident budget. The only two it passed are the
+controls, where the correct behaviour is to do nothing and it made zero
+tool calls. Every scenario requiring real investigation either timed
+out or came back wrong. An agent that needs four minutes has failed the
+job whatever it eventually concludes, so the deadline is scored, not
+waived.
 
-Worth noting against the temptation to judge a model by a demo: qwen diagnoses
-`upstream_cascade` correctly in two tool calls, which looks excellent. That
-scenario is in the development set. On the ten it has never seen, it scores
-2/10.
+> **Why the held-out number is the one quoted:** qwen diagnoses
+> `upstream_cascade` correctly in two tool calls, which demos
+> beautifully. That scenario is in the *development* set. On the ten it
+> has never seen, it scores 2/10.
 
 This is two models on one task at one point in time, not a claim about
-language models in general. It is the comparison the rule baseline
-exists to make possible: either a model earns its cost on the hard and
-ambiguous cases, or you find that out before production rather than
-after.
+language models in general.
 
-Validation is enforced on the model's side regardless: an invented root
-cause falls back to the rule answer, a hallucinated tool name is
+**Validation is enforced on the model's side regardless.** An invented
+root cause falls back to the rule answer, a hallucinated tool name is
 treated as "done", a provider outage degrades instead of failing the
 incident, and a model cannot clear an injection flag the server already
 raised.
@@ -383,32 +420,31 @@ Full write-up in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md). The
 one-line version: **every control is enforced in code or in the
 database, never in a prompt.**
 
-- Pipeline and table names are allowlisted against the catalog before
-  reaching SQL; every value is a bind parameter
-- Untrusted text is wrapped, scanned and never inlined
-- Tools are tiered; the investigate loop can only reach read tools
-- There is no approval tool, and no graph path to `execute` that skips
-  the human
-- `ops.action_events` is append-only and hash-chained; both chains are
-  verifiable with `python -m ops.approve --verify-chain`
-- A2A responses are field-allowlisted, with a denylist of names that
-  denote orchestrator decisions
+| Control | Enforcement |
+|---|---|
+| Pipeline and table names | Allowlisted against the catalog before reaching SQL; every value a bind parameter |
+| Untrusted text | Wrapped, scanned, never inlined |
+| Tool permissions | Three tiers; the investigate loop can only reach read tools |
+| Approval | No approval tool exists, and no graph path to `execute` skips the human |
+| Audit log | `ops.action_events` is append-only and hash-chained — verify with `python -m ops.approve --verify-chain` |
+| A2A responses | Field-allowlisted, with a denylist of names that denote orchestrator decisions |
 
 ---
 
 ## Repository layout
 
 ```
-migrations/       7 versioned SQL migrations
-warehouse/        the simulated platform: catalog, seasonality,
-                  seed, 25 dev scenarios, 10 held-out scenarios
-mcp_server/       20 MCP tools in 3 permission tiers + security boundary
-agent/            LangGraph orchestrator, planners, rule baseline
-a2a/              agent cards, JSON-RPC server/client, 2 specialists
-ops/              human approval CLI, end-to-end demo
-evals/            harness, scoring, CI gate
-tests/            194 tests
-docs/             threat model, commit convention
+migrations/     7 versioned SQL migrations
+warehouse/      the simulated platform: catalog, seasonality, seed,
+                25 dev + 10 held-out + 12 real-world scenarios
+data/           committed TLC partition metadata (324 partitions)
+mcp_server/     22 MCP tools in 3 permission tiers + security boundary
+agent/          LangGraph orchestrator, planners, rule baseline
+a2a/            agent cards, JSON-RPC server/client, 2 specialists
+ops/            approval CLI, live console, demo, replay recorder
+evals/          harness, scoring, CI gate
+docs/replay/    the static replay page
+tests/          342 tests across 10 files
 ```
 
 ---
@@ -418,24 +454,14 @@ docs/             threat model, commit convention
 Stated plainly, because a portfolio project that claims none is not
 being honest.
 
-- **The model planners have never run.** No API key was available
-  during development. Both paths are written to each SDK's documented
-  interface and validated locally; treat the first real run as a smoke
-  test.
-- **Remediation is simulated.** `_perform()` records what a real
-  executor would have done. Wiring it to Airflow or dbt Cloud is a
-  contained change because every control around it is already enforced.
-- **Lineage is partial**, covering the revenue spine only — which is
-  realistic, and the tools say so rather than implying completeness.
-- **A2A uses HMAC, not JWS.** That authenticates a pre-shared
-  relationship, not a public identity. Right inside one organisation,
-  wrong for a public agent marketplace.
-- **The audit log is tamper-evident, not tamper-proof.** Someone with
-  `ALTER TABLE` rights can disable the triggers; the chain still
-  detects the edit afterwards.
-- **The platform is simulated.** 120 pipelines of synthetic metadata
-  with deterministic seeding — not a connection to a real Airflow
-  instance.
+| Limitation | Detail |
+|---|---|
+| **The platform is simulated** | 120 pipelines of synthetic metadata with deterministic seeding — not a live Airflow instance |
+| **Remediation is simulated** | `_perform()` records what a real executor would have done. Wiring it to Airflow or dbt Cloud is contained, because every control around it is already enforced. |
+| **Two planners never ran** | `anthropic` and `openai` are written to each SDK's documented interface and validated locally, but only `groq` has hit a live endpoint. Treat their first real run as a smoke test. |
+| **Lineage is partial** | Covers the revenue spine only — which is realistic, and the tools say so rather than implying completeness |
+| **A2A uses HMAC, not JWS** | Authenticates a pre-shared relationship, not a public identity. Right inside one organisation, wrong for a public marketplace. |
+| **The audit log is tamper-evident, not tamper-proof** | Someone with `ALTER TABLE` rights can disable the triggers; the chain still detects the edit afterwards |
 
 ---
 
