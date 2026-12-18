@@ -45,19 +45,21 @@ there is no edge from decide to execute. Approval is structural.
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
 import os
 import time
 from typing import Any
 
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.config import get_config
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from agent.providers import get_planner
 from agent.state import IncidentState, evidence_index
 from mcp_server import tools as T
-from mcp_server.security import SecurityError, log_call
+from mcp_server.security import ApprovalRequired, SecurityError, log_call
 from warehouse import db
 
 MAX_INVESTIGATION_STEPS = int(os.environ.get("MAX_STEPS", "12"))
@@ -156,6 +158,25 @@ def _call(tool: str, args: dict,
 #  Nodes
 # =====================================================================
 
+def _attach_thread(incident_id: str) -> None:
+    """Record the LangGraph thread on the incident (F7).
+
+    A paused run is then found from the incident or action a human is
+    looking at, not from a thread id someone had to copy out of a
+    terminal. Best-effort: losing the link must not lose the diagnosis,
+    and a node called directly (outside a graph, as tests do) has no
+    thread to record.
+    """
+    try:
+        thread = (get_config().get("configurable") or {}).get("thread_id")
+    except RuntimeError:
+        return
+    if thread:
+        with contextlib.suppress(Exception):
+            db.execute("UPDATE ops.incidents SET workflow_thread_id=%s "
+                       "WHERE incident_id=%s", (str(thread)[:120], incident_id))
+
+
 def node_triage(state: IncidentState) -> dict:
     planner = get_planner()
     health = T.get_platform_health(state["logical_date"])
@@ -168,6 +189,7 @@ def node_triage(state: IncidentState) -> dict:
 
     inc = T.open_incident(state["logical_date"], decision["pipeline_name"],
                           decision.get("severity", "sev3"))
+    _attach_thread(inc["incident_id"])
     return {
         "health": health,
         "candidate": decision["pipeline_name"],
@@ -439,8 +461,9 @@ def node_await_approval(state: IncidentState) -> dict:
         "action_id": action_id,
         "risk_level": (state.get("outcome") or {}).get("risk_level"),
         "root_cause": (state.get("hypothesis") or {}).get("root_cause"),
-        "approve_with": f"python -m ops.approve --approve {action_id} "
-                        f"--as <username>",
+        # The approver's token comes from APPROVER_TOKEN or a prompt,
+        # never from this payload or the command line.
+        "approve_with": f"python -m ops.approve --approve {action_id}",
     })
     return {"notes": [f"resumed after approval signal: {answer}"]}
 
@@ -451,18 +474,34 @@ def node_execute(state: IncidentState) -> dict:
     The resume signal is not the authority. It merely wakes the graph
     up; the approval still has to exist as an event, by a named
     approver with sufficient authority.
+
+    The status reported is the incident's status as the DATABASE holds
+    it after execution. It used to be "resolved" whatever happened,
+    including when another worker held the action or the executor
+    failed (F3).
     """
     action_id = state["action_id"]
-    row = db.query("SELECT approval_status FROM ops.agent_actions "
+    row = db.query("SELECT approval_status, incident_id FROM ops.agent_actions "
                    "WHERE action_id=%s", (action_id,))
     if not row or row[0]["approval_status"] != "approved":
         status = row[0]["approval_status"] if row else "missing"
         return {"status": f"not_executed_{status}",
                 "notes": [f"resume received but action #{action_id} is "
                           f"'{status}', not approved; refusing to execute"]}
-    result = T.execute_approved_action(action_id)
-    return {"status": "resolved",
-            "notes": [f"executed action #{action_id}: {result['status']}"]}
+    try:
+        result = T.execute_approved_action(action_id)
+    except (ApprovalRequired, SecurityError) as exc:
+        return {"status": "not_executed_refused",
+                "notes": [f"execution of action #{action_id} refused: {exc}"]}
+
+    inc = db.query("SELECT status FROM ops.incidents WHERE incident_id=%s",
+                   (row[0]["incident_id"],))
+    incident_status = inc[0]["status"] if inc else "missing"
+    status = ("resolved" if incident_status == "resolved"
+              else f"execution_{result['status']}")
+    return {"status": status,
+            "notes": [f"action #{action_id}: {result['status']}; "
+                      f"incident is {incident_status}"]}
 
 
 def node_escalate(state: IncidentState) -> dict:
@@ -490,6 +529,7 @@ def node_close(state: IncidentState) -> dict:
               or (state.get("notes") or ["nothing anomalous"])[-1])
     if not inc:
         inc = T.open_incident(state["logical_date"], None, "none")["incident_id"]
+        _attach_thread(inc)
     T.close_incident_no_action(inc, reason)
     return {"incident_id": inc, "status": "no_incident",
             "notes": ["closed with no action"]}
@@ -525,21 +565,45 @@ def after_decide(state: IncidentState) -> str:
 #  Build
 # =====================================================================
 
+# Which database login each node runs as (F2). Everything up to the
+# proposal is investigation. Only execute acts as the executor, and no
+# node acts as an approver: approval is not something the graph does.
+NODE_ROLES = {"execute": "executor"}
+
+
+def _in_role(role: str, fn):
+    """Run a node under one component's database login.
+
+    Set inside the node, not around graph.invoke, so it holds whichever
+    thread LangGraph runs the node on. With no role logins configured
+    this changes nothing (warehouse/db.py falls back to PG*).
+    """
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with db.as_role(role):
+            return fn(*args, **kwargs)
+    return run
+
+
 def build_graph(checkpointer: Any = None):
     g = StateGraph(IncidentState)
 
-    g.add_node("triage", node_triage)
-    g.add_node("investigate", node_investigate)
-    g.add_node("hypothesise", node_hypothesise)
-    g.add_node("delegate", node_delegate)
-    g.add_node("assess_impact", node_assess_impact)
-    g.add_node("route", node_route)
-    g.add_node("decide", node_decide)
-    g.add_node("propose", node_propose)
-    g.add_node("await_approval", node_await_approval)
-    g.add_node("execute", node_execute)
-    g.add_node("escalate", node_escalate)
-    g.add_node("close", node_close)
+    nodes = {
+        "triage": node_triage,
+        "investigate": node_investigate,
+        "hypothesise": node_hypothesise,
+        "delegate": node_delegate,
+        "assess_impact": node_assess_impact,
+        "route": node_route,
+        "decide": node_decide,
+        "propose": node_propose,
+        "await_approval": node_await_approval,
+        "execute": node_execute,
+        "escalate": node_escalate,
+        "close": node_close,
+    }
+    for name, fn in nodes.items():
+        g.add_node(name, _in_role(NODE_ROLES.get(name, "investigator"), fn))
 
     g.add_edge(START, "triage")
     g.add_conditional_edges("triage", after_triage,
@@ -572,13 +636,15 @@ def postgres_checkpointer():
     InMemorySaver is fine for tests and eval runs, which complete in
     one process. A real deployment needs this: the gap between 'agent
     proposes' and 'human approves' is measured in hours.
+
+    The connection string comes from warehouse.db, so it carries the
+    password and the investigator login when configured. It used to be
+    rebuilt here without PGPASSWORD, which failed on any database with
+    a password, the shipped docker-compose one included (F7). Tables
+    live in the `workflow` schema from migration 008.
     """
     from langgraph.checkpoint.postgres import PostgresSaver
-    host = os.environ.get("PGHOST", "/tmp")
-    port = os.environ.get("PGPORT", "5432")
-    user = os.environ.get("PGUSER", "postgres")
-    name = os.environ.get("PGDATABASE", "postgres")
-    conn = f"postgresql://{user}@/{name}?host={host}&port={port}"
+    conn = db.dsn("investigator", options="-c search_path=workflow")
     cm = PostgresSaver.from_conn_string(conn)
     saver = cm.__enter__()
     saver.setup()

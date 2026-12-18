@@ -1,7 +1,7 @@
 # Targets are the project's actual workflow. `make check` is what CI
 # runs and what every commit must leave passing.
 
-.PHONY: help setup db migrate seed reset test lint evals holdout gate demo agent specialists clean check
+.PHONY: help setup db migrate seed reset roles test lint evals holdout gate demo agent specialists clean check config
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -21,6 +21,12 @@ seed:           ## load 120 pipelines and 90 days of healthy history
 
 reset:          ## drop everything and rebuild from scratch
 	python -m warehouse.migrate --reset && python -m warehouse.seed
+
+roles:          ## create the component database logins from PGUSER_<ROLE>/PGPASSWORD_<ROLE>
+	python -m warehouse.roles --provision
+
+config:         ## list what APP_ENV=production would refuse
+	python -m warehouse.settings --check
 
 test:           ## run the test suite
 	python -m pytest tests/ -q
@@ -44,7 +50,7 @@ demo:           ## walk one incident end to end without an LLM
 	python -m ops.demo upstream_cascade
 
 console:        ## live operator console -- watch a run, then approve or reject
-	python -m ops.live --scenario upstream_cascade
+	python -m ops.live --scenario upstream_cascade --demo-identities
 
 agent:          ## run the agent against one scenario
 	python -m agent.run --scenario upstream_cascade

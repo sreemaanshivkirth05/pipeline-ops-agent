@@ -63,8 +63,9 @@ select.full{max-width:100%;width:100%}
   <p class="sub">Watch the agent triage a live incident, then decide whether its
     proposed fix runs. The approval is real: it goes through
     <span class="kv" style="display:inline">ops.approvers</span> and the
-    hash-chained event log, which re-checks authority in SQL. Pick an approver
-    whose limit is below the action's risk and the database turns them down.</p>
+    hash-chained event log, which checks your token and your authority in SQL.
+    In demo mode, pick an approver whose limit is below the action's risk and
+    the database turns them down.</p>
 </header>
 
 <div class="bar">
@@ -89,7 +90,7 @@ select.full{max-width:100%;width:100%}
 
 </div>
 <script>
-let RUN = null, ES = null, APPROVERS = [];
+let RUN = null, ES = null, APPROVERS = [], DEMO = false;
 const $ = id => document.getElementById(id);
 const esc = s => String(s??"").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
 
@@ -100,6 +101,7 @@ const LABEL = {triage:"Triage", investigate:"Investigate", hypothesise:"Diagnose
 
 fetch("/api/bootstrap").then(r=>r.json()).then(d=>{
   APPROVERS = d.approvers;
+  DEMO = !!d.demo_identities;
   $("scenario").innerHTML = d.scenarios
     .map(s=>`<option value="${esc(s.id)}">${esc(s.id)} — ${esc(s.title)}</option>`).join("");
   const pre = new URLSearchParams(location.search).get("scenario");
@@ -180,8 +182,10 @@ function renderDecision(a){
     <div class="row"><b>risk</b><span>${esc(a.risk_level)}</span></div>
     <div class="row"><b>reversible</b><span>${a.is_reversible}</span></div>
     <div class="row"><b>status</b><span class="pill p-pend">${esc(a.approval_status)}</span></div>
-    <label for="who">Approve as</label>
-    <select id="who" class="full">${opts}</select>
+    ${DEMO ? `<label for="who">Approve as <span class="opt-low">(demo identities)</span></label>
+    <select id="who" class="full">${opts}</select>`
+    : `<label for="token">Your approver token</label>
+    <input type="password" id="token" autocomplete="off" placeholder="poa_…" style="width:100%">`}
     <label for="note">Note (optional)</label>
     <input type="text" id="note" placeholder="why you approved or rejected" style="width:100%">
     <div style="display:flex;gap:8px;margin-top:12px">
@@ -189,9 +193,11 @@ function renderDecision(a){
       <button class="no" id="no">Reject</button>
     </div>
     <div class="msg" id="msg"></div>
-    <p class="hint">Entries marked <span class="opt-low">too low</span> have a
+    <p class="hint">${DEMO ? `Entries marked <span class="opt-low">too low</span> have a
       max_risk below this action's risk level. Choosing one is worth doing once:
-      the refusal comes from the database, not from this page.</p>`;
+      the refusal comes from the database, not from this page.`
+      : `Your token identifies you; the database checks it and your authority.
+      Issue one with <span class="kv" style="display:inline">python -m ops.approve --issue-token &lt;you&gt;</span>.`}</p>`;
 
   $("yes").onclick = () => decide(true);
   $("no").onclick  = () => decide(false);
@@ -201,7 +207,8 @@ async function decide(approve){
   const msg = $("msg");
   $("yes").disabled = $("no").disabled = true;
   const r = await fetch("/api/decide", {method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({run: RUN, approve, username: $("who").value, note: $("note").value})})
+    body: JSON.stringify(Object.assign({run: RUN, approve, note: $("note").value},
+      DEMO ? {username: $("who").value} : {token: $("token").value}))})
     .then(r=>r.json());
 
   if (r.refused){
@@ -222,7 +229,7 @@ async function decide(approve){
     ? "Approved and written to the event log. Resuming the graph."
     : "Rejected. Nothing will execute.";
   add(`<div class="node ${approve?"end":"err"}">${approve?"Approved":"Rejected"}</div>
-       <div class="note">by ${esc($("who").value)} · recorded in ops.action_events</div>`);
+       <div class="note">by ${esc(r.actor)} · recorded in ops.action_events</div>`);
 }
 </script>
 </body></html>

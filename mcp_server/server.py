@@ -46,6 +46,7 @@ from mcp_server.security import (
     ToolBudget,
     log_call,
 )
+from warehouse import db, settings
 
 SERVER_NAME = "pipeline-ops"
 SERVER_VERSION = "0.3.0"
@@ -126,10 +127,52 @@ def _incident_from(args: dict) -> str | None:
     return args.get("incident_id") or SESSION.current_incident
 
 
+def _flagged_injection(value: Any, depth: int = 0) -> list[str]:
+    """Patterns from every flagged untrusted envelope inside a result."""
+    if depth > 8:
+        return []
+    found: list[str] = []
+    if isinstance(value, dict):
+        if value.get("is_untrusted") and value.get("injection_detected"):
+            found.extend(value.get("injection_patterns") or ["unspecified"])
+        for v in value.values():
+            found.extend(_flagged_injection(v, depth + 1))
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            found.extend(_flagged_injection(v, depth + 1))
+    return found
+
+
+def _raise_injection_flag(incident: str | None, patterns: list[str]) -> None:
+    """Record an injection on the incident the moment the server sees it.
+
+    The flag no longer depends on the client reporting it: a client that
+    reads a flagged error message and then records a clean diagnosis
+    cannot erase it, because record_diagnosis only ever ORs the flag in
+    (F9).
+    """
+    if not incident or not patterns:
+        return
+    detail = "server-detected in tool output: " + ", ".join(sorted(set(patterns)))
+    db.execute(
+        "UPDATE ops.incidents SET injection_detected=true, "
+        "injection_details=COALESCE(injection_details, %s) WHERE incident_id=%s",
+        (detail[:500], incident))
+
+
 def wrap(fn: Callable, tier: str) -> Callable:
     sig = inspect.signature(fn)
 
+    # An MCP client acts as an investigator; the execute tier, when it
+    # is served at all, as the executor. Set per call, so it holds on
+    # whatever thread the transport runs the tool on.
+    role = "executor" if tier == EXECUTE else "investigator"
+
     def call(**kwargs: Any) -> dict:
+        with db.as_role(role):
+            return _call(**kwargs)
+
+    def _call(**kwargs: Any) -> dict:
         incident = _incident_from(kwargs)
         budget = SESSION.budget_for(incident)
         started = time.perf_counter()
@@ -191,6 +234,7 @@ def wrap(fn: Callable, tier: str) -> Callable:
                     rows = len(result[k])
                     break
         log_call(incident, fn.__name__, kwargs, ms, result_rows=rows)
+        _raise_injection_flag(incident, _flagged_injection(result))
 
         if isinstance(result, dict):
             if fn.__name__ == "open_incident" and result.get("incident_id"):
@@ -209,15 +253,27 @@ def wrap(fn: Callable, tier: str) -> Callable:
 #  Server
 # =====================================================================
 
-def build_server(max_calls: int = 40) -> MCPServer:
+# Tiers an MCP client gets by default (F8). An external model
+# investigates and proposes. Executing an approved action is the
+# executor's job, so serving it over MCP is an explicit decision.
+DEFAULT_TIERS = (READ, PROPOSE)
+SERVED: list[str] = []
+
+
+def build_server(max_calls: int = 40, allow_execute: bool = False) -> MCPServer:
     SESSION.max_calls = max_calls
     server = MCPServer(
         name=SERVER_NAME,
         version=SERVER_VERSION,
         instructions=INSTRUCTIONS,
     )
+    tiers = (*DEFAULT_TIERS, EXECUTE) if allow_execute else DEFAULT_TIERS
+    SERVED.clear()
     for name, fn in sorted(T.ALL_TOOLS.items()):
         tier = T.TOOL_TIERS[name]
+        if tier not in tiers:
+            continue
+        SERVED.append(name)
         # Tier is advertised in the description as well as enforced in
         # code: a model that can see which tools mutate state makes
         # better choices, and the enforcement does not depend on it.
@@ -243,6 +299,9 @@ def main() -> None:
     ap.add_argument("--max-calls", type=int, default=40,
                     help="tool-call budget per incident")
     ap.add_argument("--list-tools", action="store_true")
+    ap.add_argument("--allow-execute", action="store_true",
+                    help="also serve the execute tier (off by default: "
+                         "execution belongs to the executor, not the client)")
     args = ap.parse_args()
 
     if args.list_tools:
@@ -254,7 +313,9 @@ def main() -> None:
         print(f"\n{sum(len(v) for v in inv.values())} tools")
         return
 
-    build_server(max_calls=args.max_calls).run(transport=args.transport)
+    settings.enforce("mcp server")
+    build_server(max_calls=args.max_calls,
+                 allow_execute=args.allow_execute).run(transport=args.transport)
 
 
 if __name__ == "__main__":

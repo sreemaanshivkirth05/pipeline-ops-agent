@@ -15,10 +15,10 @@ Why the approval here is real
 It would be easy, and worthless, to wire the Approve button to a flag. This
 one goes through exactly the path ops/approve.py uses:
 
-  1. the approver must exist in ops.approvers and be active
+  1. the token must belong to an approver who exists and is active
   2. ops.approvers.max_risk must cover the action's risk_level
-  3. ops.record_action_event appends to the hash-chained event log, and
-     re-checks the approver's authority *in SQL* while doing it
+  3. ops.decide_action checks both *in SQL* and appends to the
+     hash-chained event log
   4. only then is the graph resumed
 
 Step 3 is why the button cannot lie. Even if this file skipped its own check,
@@ -26,10 +26,17 @@ the database would refuse the event. And resuming the graph is not itself
 permission: node_execute re-reads approval_status from the database before it
 executes anything, so a forged resume signal wakes the graph into a refusal.
 
-The approver picker is deliberately populated with people of differing
-authority, because the refusal is the thing worth seeing. Pick someone whose
-max_risk is below the action's risk_level and the console shows the database
-turning them down.
+Who is approving is proven by the approver's personal token, which the
+database checks inside ops.decide_action (docs/BATCH1_SECURITY.md, F1). The
+operator pastes their token into the decision panel. The page never sees
+anyone else's.
+
+For a demo on one laptop, `--demo-identities` issues short-lived tokens for
+every seeded approver, keeps them in this process and lets the picker choose
+whose token is used. That is a deliberate return to "whoever clicks is whoever
+they pick", so it is refused unless the console listens on a loopback address,
+and refused outright with APP_ENV=production. The picker is populated with
+people of differing authority, because the refusal is the thing worth seeing.
 
 There is deliberately no MCP tool for approving, here or anywhere. The agent
 cannot reach this surface; it is for humans only.
@@ -52,7 +59,7 @@ from typing import Any
 from agent.graph import build_graph, postgres_checkpointer
 from agent.state import new_state
 from ops import approve as approve_cli
-from warehouse import db, failures
+from warehouse import db, failures, settings
 
 PAGE = pathlib.Path(__file__).resolve().parent / "live.html"
 
@@ -62,6 +69,13 @@ PAGE = pathlib.Path(__file__).resolve().parent / "live.html"
 RUNS: dict[str, Run] = {}
 MAX_RUNS = 20
 _LOCK = threading.Lock()
+
+# username -> token, only with --demo-identities. Held here, never sent to
+# the browser: the page names an approver and this process supplies the
+# token it issued for them.
+DEMO_TOKENS: dict[str, str] = {}
+DEMO_TOKEN_TTL_HOURS = 8
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
 class Run:
@@ -238,6 +252,7 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT username, display_name, team_name, max_risk "
                         "FROM ops.approvers WHERE is_active ORDER BY max_risk, username"
                     ),
+                    "demo_identities": bool(DEMO_TOKENS),
                 }
             )
         if path == "/api/events":
@@ -279,35 +294,33 @@ class Handler(BaseHTTPRequestHandler):
         if run.action is None:
             return self._json({"error": "no action is awaiting a decision"}, 409)
 
-        username = body.get("username", "")
         approved = bool(body.get("approve"))
         action_id = run.action["action_id"]
 
-        # The real path, identical to the CLI: existence, active, authority,
-        # and then the database re-checking authority inside the event append.
-        rc = approve_cli.decide(action_id, username, approved, body.get("note"))
-        if rc != 0:
-            row = db.query(
-                "SELECT max_risk FROM ops.approvers WHERE username=%s", (username,)
-            )
+        # Demo mode: the page names an approver and this process supplies
+        # the token it issued for them. Otherwise the operator's own token
+        # is the only identity, and a username is at most an assertion.
+        if DEMO_TOKENS:
+            username = body.get("username", "")
+            token, claimed = DEMO_TOKENS.get(username), None
+        else:
+            token = (body.get("token") or "").strip() or None
+            claimed = (body.get("username") or "").strip() or None
+
+        # The real path, identical to the CLI: token -> approver, active,
+        # authority, all inside ops.decide_action.
+        code, message, actor = approve_cli.decide_detailed(
+            action_id, approved, token, body.get("note"), claimed_username=claimed)
+        if code != approve_cli.OK:
             return self._json(
-                {
-                    "ok": False,
-                    "refused": True,
-                    "reason": (
-                        f"{username} has max_risk="
-                        f"'{row[0]['max_risk'] if row else 'unknown'}' but this action is "
-                        f"risk_level='{run.action['risk_level']}'"
-                        if rc == 2
-                        else "the action is no longer pending"
-                    ),
-                },
+                {"ok": False, "refused": code in (approve_cli.REFUSED, approve_cli.EXPIRED),
+                 "reason": message},
                 200,
             )
 
-        run.decision = {"approved": approved, "username": username}
+        run.decision = {"approved": approved, "username": actor}
         run.decided.set()
-        return self._json({"ok": True, "approved": approved})
+        return self._json({"ok": True, "approved": approved, "actor": actor})
 
     def _sse(self):
         run_id = ""
@@ -346,20 +359,44 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
 
+def enable_demo_identities(host: str) -> int:
+    """Issue a short-lived token per active approver, held in this process."""
+    if settings.is_production():
+        raise SystemExit("--demo-identities is refused with APP_ENV=production")
+    if host not in _LOOPBACK:
+        raise SystemExit(f"--demo-identities is refused on {host}: loopback only")
+    for row in db.query("SELECT username FROM ops.approvers WHERE is_active"):
+        DEMO_TOKENS[row["username"]] = approve_cli.issue_token(
+            row["username"], DEMO_TOKEN_TTL_HOURS, label="live-console-demo")
+    print(f"DEMO IDENTITIES: issued {len(DEMO_TOKENS)} approver tokens valid for "
+          f"{DEMO_TOKEN_TTL_HOURS}h. Whoever uses this page can act as any of them.")
+    return len(DEMO_TOKENS)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--port", type=int, default=8900)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--scenario", default=None, help="preselect a scenario in the UI")
+    ap.add_argument("--demo-identities", action="store_true",
+                    help="issue short-lived tokens for every seeded approver and let "
+                         "the picker choose; loopback only, never in production")
     args = ap.parse_args()
 
     if not PAGE.exists():
         raise SystemExit(f"missing {PAGE}")
+    settings.enforce("live console")
+    if args.demo_identities:
+        enable_demo_identities(args.host)
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"operator console on http://{args.host}:{args.port}")
-    print("approvals go through ops.approvers and the hash-chained event log;")
-    print("pick an approver below the action's risk level to see it refused.")
+    print("approvals go through ops.decide_action and the hash-chained event log;")
+    if DEMO_TOKENS:
+        print("pick an approver below the action's risk level to see it refused.")
+    else:
+        print("approve with your own token (python -m ops.approve --issue-token <you>),")
+        print("or restart with --demo-identities for the local demo.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -11,7 +11,9 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      # From .env. The fallback keeps `docker compose up` working on a
+      # laptop; APP_ENV=production refuses it (warehouse/settings.py).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       POSTGRES_DB: pipeline_ops
     ports:
       - "5432:5432"
@@ -34,7 +36,7 @@ services:
       PGHOST: postgres
       PGPORT: "5432"
       PGUSER: postgres
-      PGPASSWORD: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
       PGDATABASE: pipeline_ops
     command: sh -c "python -m warehouse.migrate && python -m warehouse.seed"
 

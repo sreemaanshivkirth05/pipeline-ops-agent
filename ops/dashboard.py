@@ -232,7 +232,7 @@ tool calls : {st.get('steps_taken')}</div>
             f"risk {e(action['risk_level'])}) is <strong>pending</strong>. "
             "Nothing has been changed."
             if action else 'No action proposed.'}</p>
-        <div class="mono">python -m ops.approve --approve {action['action_id'] if action else 'N'} --as &lt;username&gt;</div>
+        <div class="mono">python -m ops.approve --approve {action['action_id'] if action else 'N'}  (token from APPROVER_TOKEN)</div>
         <p style="margin-top:9px">There is no approval tool the agent can call, and no graph edge
            from <span class="mono">decide</span> to <span class="mono">execute</span>.
            A test asserts both against the compiled graph.</p>
