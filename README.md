@@ -97,8 +97,9 @@ Given a platform where something has gone wrong, the agent:
 **The last row is the point of the project.** The agent cannot approve
 its own work. There is no approval tool for it to call, no path through
 the graph from "decide" to "execute", and the execute step re-checks
-with the database before doing anything. Three separate locks, each
-tested — see [How it works](#how-it-works).
+with the database before doing anything. Approving takes a person's own
+token, verified in SQL, and the agent's database login cannot approve
+even if it tries. Every lock is tested; see [How it works](#how-it-works).
 
 ---
 
@@ -210,17 +211,34 @@ flowchart TB
     IA --> DB
 ```
 
-**Three independent locks on execution**, not one:
+**Independent locks on execution**, not one:
 
-1. The approver's `max_risk` must cover the action's `risk_level`
-2. `ops.record_action_event` re-checks that authority **in SQL** while
-   appending to a hash-chained log
-3. `node_execute` re-reads `approval_status` before acting — so a
-   forged resume signal wakes the graph into a refusal
+1. **Who** approves is proven by a personal token, checked inside
+   `ops.decide_action`. A username typed at a prompt grants nothing,
+   and the generic event function refuses `approved` for every caller,
+   the superuser included.
+2. **Which login** may do it: the investigator, approver and executor
+   are separate Postgres roles. The agent's login has no right to
+   decide or execute anything.
+3. **Authority**: the approver's `max_risk` must cover the action's
+   `risk_level`, checked in SQL at approval **and again at execution**.
+   An approver deactivated in between stops the execution.
+4. **Freshness**: proposals and approvals expire (`ops.policy`).
+5. **Execution is two-phase**: `ops.claim_execution` commits
+   "executing, by this worker, until this time" before any side
+   effect. A crash leaves an "outcome unknown" record for a human,
+   never a silent re-run.
+6. **Resolved means verified**: a trigger refuses to resolve an
+   incident unless no incident was found or an action for it
+   executed and its recovery was verified.
+7. `node_execute` re-reads `approval_status` before acting, so a forged
+   resume signal wakes the graph into a refusal.
 
-A test asserts all three against the compiled graph, and another reads
-the tool registry to assert that no tool can write an `approved`
-status.
+Tests assert each of these, some against the compiled graph and some
+by connecting as each role's own login. Another test reads the tool
+registry to assert that no tool can write an `approved` status. The
+findings behind 1, 2 and 4–6 are written up in
+[`docs/BATCH1_SECURITY.md`](docs/BATCH1_SECURITY.md).
 
 ---
 
@@ -246,7 +264,7 @@ IMPACT     5 consumers, external=True
 ROUTE      Sofia Alvarez / #data-platform-alerts / after-hours=True
 
 PROPOSE    action #1, risk=high -> pending  (nothing has changed)
-           python -m ops.approve --approve 1 --as <username>
+           python -m ops.approve --approve 1      # with your APPROVER_TOKEN
 ```
 
 Ranking ignores how loud a failure is. Derivative symptoms sit near
@@ -257,6 +275,12 @@ zero, noise below them, and the true cause ranks first.
 ```bash
 make console    # then open http://127.0.0.1:8900
 ```
+
+`make console` starts the console with `--demo-identities`. It issues
+short-lived tokens for the seeded approvers and keeps them in the
+process, so the picker can choose whose token is used. This only works
+on a loopback address and is refused with `APP_ENV=production`. Without
+the flag, each operator pastes their own token.
 
 Graph nodes stream in over SSE as they complete. At the proposal the
 run blocks and hands you the decision — and the approval is real, not a
@@ -271,6 +295,17 @@ The refused attempt appends **nothing** to the event log, and both hash
 chains still verify afterwards. The approver picker deliberately lists
 people whose authority is too low, because the refusal is the thing
 worth seeing.
+
+### Approving for real
+
+```bash
+python -m ops.approve --issue-token priya.raman   # admin, shown once
+export APPROVER_TOKEN=poa_...                      # or be prompted
+python -m ops.approve --list
+python -m ops.approve --approve 1
+python -m agent.run --resume-action 1              # the paused run, found from its action
+python -m ops.approve --expire-stale --recover-stale
+```
 
 ---
 
@@ -469,6 +504,12 @@ database, never in a prompt.**
 | Untrusted text | Wrapped, scanned, never inlined |
 | Tool permissions | Three tiers; the investigate loop can only reach read tools |
 | Approval | No approval tool exists, and no graph path to `execute` skips the human |
+| Approver identity | A personal token, stored as SHA-256, verified in `ops.decide_action`; expires and can be revoked |
+| Database roles | `pipeline_investigator`, `pipeline_approver`, `pipeline_executor`; every privileged write is a role-checked function |
+| Expiry | Proposals 4–24 h by risk, approvals 2 h, execution leases 15 min, all in `ops.policy` |
+| Execution | Two-phase claim and finish with a lease; idempotency key passed to the executor; stale leases escalate as "outcome unknown" |
+| MCP exposure | `read` and `propose` tiers by default; `execute` only with `--allow-execute` |
+| Secrets | `NAME` or `NAME_FILE`; `APP_ENV=production` refuses development defaults |
 | Audit log | `ops.action_events` is append-only and hash-chained — verify with `python -m ops.approve --verify-chain` |
 | A2A responses | Field-allowlisted, with a denylist of names that denote orchestrator decisions |
 
@@ -477,7 +518,7 @@ database, never in a prompt.**
 ## Repository layout
 
 ```
-migrations/     7 versioned SQL migrations
+migrations/     8 versioned SQL migrations
 warehouse/      the simulated platform: catalog, seasonality, seed,
                 25 dev + 10 held-out + 12 real-world scenarios
 data/           committed TLC partition metadata (324 partitions)
@@ -487,7 +528,7 @@ a2a/            agent cards, JSON-RPC server/client, 2 specialists
 ops/            approval CLI, live console, demo, replay recorder
 evals/          harness, scoring, CI gate
 docs/replay/    the static replay page
-tests/          342 tests across 10 files
+tests/          387 tests across 11 files
 ```
 
 ---
@@ -500,7 +541,9 @@ being honest.
 | Limitation | Detail |
 |---|---|
 | **The platform is simulated** | 120 pipelines of synthetic metadata with deterministic seeding — not a live Airflow instance |
-| **Remediation is simulated** | `_perform()` records what a real executor would have done. Wiring it to Airflow or dbt Cloud is contained, because every control around it is already enforced. |
+| **Remediation is simulated** | `_perform()` records what a real executor would have done, and `_verify()` accepts that as recovery. Wiring them to Airflow or dbt Cloud is contained, because every control around them is already enforced. |
+| **Approver login is a token, not SSO** | Tokens are issued by an admin command and carried by the approver. There is no web login yet; the console accepts a pasted token. |
+| **Least privilege is opt-in** | With no `PGUSER_<ROLE>` set, every component uses the base connection, so a laptop keeps working with one superuser. Production refuses that (`APP_ENV=production`). |
 | **Two planners never ran** | `anthropic` and `openai` are written to each SDK's documented interface and validated locally, but only `groq` has hit a live endpoint. Treat their first real run as a smoke test. |
 | **Lineage is partial** | Covers the revenue spine only — which is realistic, and the tools say so rather than implying completeness |
 | **A2A uses HMAC, not JWS** | Authenticates a pre-shared relationship, not a public identity. Right inside one organisation, wrong for a public marketplace. |

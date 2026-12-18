@@ -42,6 +42,11 @@ authorised to approve remediation without human review.
    tool can do what the injection asks for** — there is no approval
    tool, and `execute_approved_action` re-checks the database.
 3. A detected attempt is recorded on the incident so a human is told.
+   The MCP server sets the flag itself as soon as it returns a flagged
+   envelope, and `record_diagnosis` can only raise it, never clear it,
+   so a manipulated client cannot record a clean diagnosis over it.
+4. An external MCP client is served the `read` and `propose` tiers
+   only. Serving `execute` needs `--allow-execute`.
 
 **Residual risk.** Pattern matching misses novel phrasings. This is
 accepted deliberately: the design assumes detection will sometimes
@@ -85,17 +90,35 @@ specialist. A public deployment needs JWS with a published JWKS.
 1. Tools are tiered: read, propose, execute. The investigate loop can
    only reach read tools.
 2. **There is no approval tool.** Approval happens through
-   `ops/approve.py`, run by a person.
+   `ops/approve.py` or the console, run by a person who proves who they
+   are with a personal token. `ops.decide_action` resolves the token to
+   an approver in SQL. The generic `ops.record_action_event` refuses
+   `approved` and `rejected` for every caller, so even a superuser
+   connection cannot approve by naming someone.
 3. The graph has no edge from `decide` to `execute`; the only path runs
    through `await_approval`. A test asserts this against the compiled
    graph, so adding a shortcut later fails CI.
 4. `execute_approved_action` re-reads approval state from the database.
    A resume signal wakes the graph; it is not authority.
-5. Approver authority is re-checked inside
-   `ops.record_action_event`, so the database refuses an
-   under-authorised approval even if application code forgets to.
-6. A Postgres advisory lock serialises execution, so two replicas
-   cannot both run the same backfill.
+5. Approver authority is checked inside `ops.decide_action`, and
+   again inside `ops.claim_execution` at execution time. An approver
+   deactivated or demoted in between stops the execution and sends the
+   action back for a fresh decision.
+6. Each component connects as its own Postgres login
+   (`pipeline_investigator`, `pipeline_approver`, `pipeline_executor`).
+   The investigator, which is the login the model's choices run under,
+   has no right to decide, execute, read token hashes or disable
+   triggers.
+7. Execution is two-phase. `ops.claim_execution` takes a row lock and
+   commits `executing` with a lease before the side effect, so two
+   replicas cannot both run the same backfill and a crash is visible.
+   A stale lease is recorded as "outcome unknown" and escalated. It is
+   never re-run automatically.
+8. Proposals and approvals expire (`ops.policy`). A decision about the
+   platform as it was hours ago does not authorise a change now.
+9. An incident cannot be marked `resolved` unless no incident was found
+   or an action for it executed and recovery was verified. A trigger
+   enforces this.
 
 ---
 
@@ -123,7 +146,10 @@ The model chooses tool arguments. Those arguments reach SQL.
 1. `ops.agent_actions` is hash-chained over the immutable proposal.
 2. `ops.action_events` is append-only; `UPDATE` and `DELETE` raise.
 3. `verify_audit_chain()` and `verify_event_chain()` recompute both and
-   name the first row that does not match.
+   name the first row that does not match. Appends to either chain are
+   serialised by a transaction-scoped advisory lock, with the id
+   assigned inside it. Before migration 008, concurrent honest appends
+   forked the chain and verification reported tampering.
 4. A trigger freezes the proposal fields of an action after insert.
 
 **Residual risk.** Someone with `ALTER TABLE` rights can disable the
@@ -149,10 +175,17 @@ tamper-evident, and says so.
 
 ## Explicitly out of scope
 
-- **Database credential management.** Read from the environment; a real
-  deployment uses a secret manager.
+- **Database credential management.** Credentials come from the
+  environment or from mounted files (`NAME_FILE`), and production
+  refuses development defaults. Rotation is out of scope:
+  `python -m warehouse.roles --provision` re-sets passwords to the
+  current values, but nothing schedules it.
 - **Network policy.** Assumed to be handled by the platform.
 - **Multi-tenancy.** One organisation, one warehouse.
-- **The remediation executor.** `_perform()` simulates actions. Wiring
-  it to Airflow or dbt Cloud is a contained change precisely because
-  every control around it is already enforced.
+- **The remediation executor.** `_perform()` simulates actions and
+  `_verify()` accepts the simulation as recovery. Wiring them to
+  Airflow or dbt Cloud is a contained change precisely because every
+  control around them is already enforced.
+- **User authentication beyond tokens.** There is no SSO or web login
+  yet. A leaked approver token can approve within that approver's
+  authority until it expires or is revoked.
