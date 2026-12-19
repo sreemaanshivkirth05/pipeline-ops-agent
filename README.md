@@ -132,6 +132,7 @@ make check      # lint + tests + eval gate — exactly what CI runs
 |---|---|
 | `make demo` | One incident, start to finish, no model required |
 | `make console` | Live operator console at `127.0.0.1:8900` |
+| `make api` | HTTP API at `127.0.0.1:8000/docs`; run `make worker` beside it |
 | `make holdout` | The held-out split — the number worth quoting |
 | `make tlc` | The real-world split |
 | `make gate` | Three repeats of every split, with CI thresholds |
@@ -295,6 +296,19 @@ The refused attempt appends **nothing** to the event log, and both hash
 chains still verify afterwards. The approver picker deliberately lists
 people whose authority is too low, because the refusal is the thing
 worth seeing.
+
+### The HTTP API
+
+```bash
+python -m api.users --create priya --role operator --approver priya.raman
+make api        # http://127.0.0.1:8000/docs
+make worker     # second terminal: runs the jobs the API queues
+```
+
+People sign in with a password, start investigations, follow them live
+over SSE and approve as themselves. The API process can record a
+decision but cannot execute; the worker can execute but cannot approve.
+Design and endpoints: [`docs/BATCH3_API.md`](docs/BATCH3_API.md).
 
 ### Approving for real
 
@@ -504,8 +518,9 @@ database, never in a prompt.**
 | Untrusted text | Wrapped, scanned, never inlined |
 | Tool permissions | Three tiers; the investigate loop can only reach read tools |
 | Approval | No approval tool exists, and no graph path to `execute` skips the human |
-| Approver identity | A personal token, stored as SHA-256, verified in `ops.decide_action`; expires and can be revoked |
-| Database roles | `pipeline_investigator`, `pipeline_approver`, `pipeline_executor`; every privileged write is a role-checked function |
+| Approver identity | A personal token or a signed-in session, verified in `ops.decide_action`; both expire and can be revoked |
+| API sign-in | scrypt proof checked in the database, which also creates the session and counts failures; five lock the account |
+| Database roles | `pipeline_investigator`, `pipeline_approver`, `pipeline_executor`, `pipeline_api`; every privileged write is a role-checked function |
 | Expiry | Proposals 4–24 h by risk, approvals 2 h, execution leases 15 min, all in `ops.policy` |
 | Execution | Two-phase claim and finish with a lease; idempotency key passed to the executor; stale leases escalate as "outcome unknown" |
 | MCP exposure | `read` and `propose` tiers by default; `execute` only with `--allow-execute` |
@@ -518,17 +533,18 @@ database, never in a prompt.**
 ## Repository layout
 
 ```
-migrations/     8 versioned SQL migrations
+migrations/     9 versioned SQL migrations
 warehouse/      the simulated platform: catalog, seasonality, seed,
                 25 dev + 10 held-out + 12 real-world scenarios
 data/           committed TLC partition metadata (324 partitions)
 mcp_server/     22 MCP tools in 3 permission tiers + security boundary
 agent/          LangGraph orchestrator, planners, rule baseline
 a2a/            agent cards, JSON-RPC server/client, 2 specialists
+api/            HTTP API, background worker, user admin
 ops/            approval CLI, live console, demo, replay recorder
 evals/          harness, scoring, CI gate
 docs/replay/    the static replay page
-tests/          387 tests across 11 files
+tests/          424 tests across 12 files
 ```
 
 ---
@@ -542,7 +558,7 @@ being honest.
 |---|---|
 | **The platform is simulated** | 120 pipelines of synthetic metadata with deterministic seeding — not a live Airflow instance |
 | **Remediation is simulated** | `_perform()` records what a real executor would have done, and `_verify()` accepts that as recovery. Wiring them to Airflow or dbt Cloud is contained, because every control around them is already enforced. |
-| **Approver login is a token, not SSO** | Tokens are issued by an admin command and carried by the approver. There is no web login yet; the console accepts a pasted token. |
+| **Sign-in is a password, not SSO** | The API has accounts and sessions but no second factor or SSO. The old console still has no login and takes a pasted approver token. |
 | **Least privilege is opt-in** | With no `PGUSER_<ROLE>` set, every component uses the base connection, so a laptop keeps working with one superuser. Production refuses that (`APP_ENV=production`). |
 | **Two planners never ran** | `anthropic` and `openai` are written to each SDK's documented interface and validated locally, but only `groq` has hit a live endpoint. Treat their first real run as a smoke test. |
 | **Lineage is partial** | Covers the revenue spine only — which is realistic, and the tools say so rather than implying completeness |
