@@ -22,6 +22,7 @@ import pytest
 from mcp_server import security as sec
 from mcp_server import tools as T
 from mcp_server.security import ApprovalRequired, SecurityError
+from tests.approvals import approve_as
 from warehouse import db, failures
 from warehouse.catalog import SPINE
 
@@ -227,9 +228,8 @@ def test_execute_without_approval_is_refused():
 
 
 def _approve(action_id: int, username: str) -> None:
-    """Approve the way a human does: by appending a lifecycle event."""
-    db.query("SELECT ops.record_action_event(%s,'approved',%s,%s,'{}'::jsonb)",
-             (action_id, username, "approved in test"))
+    """Approve the way a human does: with their own token (tests/approvals.py)."""
+    approve_as(action_id, username, "approved in test")
 
 
 def test_database_refuses_an_approver_without_authority():

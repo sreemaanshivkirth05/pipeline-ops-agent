@@ -29,6 +29,7 @@ from evals.harness import run_scenario
 from mcp_server import security as sec
 from mcp_server import tools as T
 from mcp_server.security import SecurityError
+from tests.approvals import approve_as
 from warehouse import db, failures, holdout
 from warehouse.catalog import SPINE
 
@@ -221,15 +222,14 @@ def test_injection_scanner_handles_pathological_input():
 # =====================================================================
 
 def test_concurrent_execution_of_one_action_runs_it_once():
-    """The advisory lock is the only thing standing between two agent
+    """The execution claim is the only thing standing between two agent
     replicas and a double backfill."""
     inc = T.open_incident(TODAY.isoformat(), None, "sev1")["incident_id"]
     a = T.propose_action(inc, "backfill", {"p": 1}, SPINE["ord_ingest"],
                          "low", True, "concurrency probe")
     lead = db.query("SELECT username FROM ops.approvers "
                     "WHERE max_risk='high' LIMIT 1")[0]["username"]
-    db.query("SELECT ops.record_action_event(%s,'approved',%s,NULL,'{}'::jsonb)",
-             (a["action_id"], lead))
+    approve_as(a["action_id"], lead)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(lambda _: T.execute_approved_action(a["action_id"]),

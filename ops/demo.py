@@ -100,7 +100,7 @@ def run(scenario: str = "upstream_cascade") -> int:
     print(f"\nPROPOSE    action #{a['action_id']} risk=high -> "
           f"{a['approval_status']}  (nothing has changed)")
     print(f"           approve with: python -m ops.approve "
-          f"--approve {a['action_id']} --as <username>")
+          f"--approve {a['action_id']}   # token from APPROVER_TOKEN")
     return a["action_id"]
 
 

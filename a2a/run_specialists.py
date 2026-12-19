@@ -27,6 +27,8 @@ def main() -> None:
     ap.add_argument("--schema-port", type=int, default=8801)
     ap.add_argument("--impact-port", type=int, default=8802)
     args = ap.parse_args()
+    from warehouse import settings
+    settings.enforce("a2a specialists")
 
     if registry.using_dev_credentials():
         print("WARNING: using development A2A credentials. Set A2A_SECRET "

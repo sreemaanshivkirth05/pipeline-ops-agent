@@ -25,6 +25,7 @@ from datetime import timedelta
 import pytest
 
 from ops import approve as approve_cli
+from tests.approvals import decide_as
 from warehouse import db, failures
 
 
@@ -94,7 +95,7 @@ def test_insufficient_authority_is_refused(pending_action):
     if weak is None:
         pytest.skip(f"no approver below risk_level={pending_action['risk_level']}")
 
-    rc = approve_cli.decide(pending_action["action_id"], weak, True)
+    rc = decide_as(pending_action["action_id"], weak, True)
     assert rc == 2, (
         f"{weak} should not be able to approve a {pending_action['risk_level']} action"
     )
@@ -113,7 +114,7 @@ def test_a_refused_approval_changes_nothing(pending_action):
         pytest.skip("no under-authorised approver available")
 
     before = _events(pending_action["action_id"])
-    approve_cli.decide(pending_action["action_id"], weak, True)
+    decide_as(pending_action["action_id"], weak, True)
 
     after = db.query(
         "SELECT approval_status FROM ops.agent_actions WHERE action_id=%s",
@@ -128,18 +129,12 @@ def test_a_refused_approval_changes_nothing(pending_action):
 def test_unknown_and_inactive_approvers_are_refused(pending_action):
     if pending_action["approval_status"] != "pending":
         pytest.skip("action already decided")
-    assert approve_cli.decide(pending_action["action_id"], "nobody.at.all", True) != 0
-
-    inactive = db.query(
-        "SELECT username FROM ops.approvers WHERE NOT is_active LIMIT 1"
-    )
-    if inactive:
-        assert (
-            approve_cli.decide(
-                pending_action["action_id"], inactive[0]["username"], True
-            )
-            != 0
-        )
+    # Identity is the token now, so "unknown approver" means a token the
+    # database has never issued. Inactive approvers are covered in
+    # tests/test_batch1_security.py, which deactivates one deliberately.
+    assert approve_cli.decide(pending_action["action_id"], True,
+                              "poa_" + "x" * 43) != 0
+    assert approve_cli.decide(pending_action["action_id"], True, None) != 0
 
 
 def test_sufficient_authority_is_accepted_and_logged(pending_action):
@@ -150,7 +145,7 @@ def test_sufficient_authority_is_accepted_and_logged(pending_action):
         pytest.skip("no sufficiently authorised approver available")
 
     before = _events(pending_action["action_id"])
-    assert approve_cli.decide(pending_action["action_id"], strong, True) == 0
+    assert decide_as(pending_action["action_id"], strong, True) == 0
     assert _events(pending_action["action_id"]) == before + 1
 
     status = db.query(
@@ -170,7 +165,7 @@ def test_the_audit_chain_survives_a_console_approval(pending_action):
     """
     strong = _approver_at_or_above(pending_action["risk_level"])
     if strong and pending_action["approval_status"] == "pending":
-        approve_cli.decide(pending_action["action_id"], strong, True)
+        decide_as(pending_action["action_id"], strong, True)
     assert approve_cli.verify_chain() == 0, "approving broke the audit chain"
 
 

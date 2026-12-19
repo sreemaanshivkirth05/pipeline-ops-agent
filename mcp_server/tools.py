@@ -27,6 +27,8 @@ TOOL DESIGN RULES USED THROUGHOUT
 from __future__ import annotations
 
 import json
+import os
+import socket
 import time
 import uuid
 from datetime import date, timedelta
@@ -1045,7 +1047,12 @@ def record_diagnosis(incident_id: str, root_cause_label: str,
            SET root_cause_label=%s, root_cause_pipeline=%s, confidence=%s,
                reasoning=%s, assigned_team=%s, assigned_engineer=%s,
                severity=COALESCE(%s, severity),
-               injection_detected=%s, injection_details=%s,
+               -- Sticky: a caller can raise the flag, never clear it.
+               -- The MCP wrapper sets it the moment a flagged envelope
+               -- is returned, and a later 'clean' diagnosis must not
+               -- erase that record (F9).
+               injection_detected = injection_detected OR %s,
+               injection_details = COALESCE(%s, injection_details),
                status='diagnosed'
            WHERE incident_id=%s""",
         (root_cause_label, cause_pipeline, conf, reasoning[:4000],
@@ -1180,15 +1187,22 @@ def close_incident_no_action(incident_id: str, reason: str) -> dict:
 def execute_approved_action(action_id: int) -> dict:
     """Run an action that a human has already approved.
 
-    Four gates, all enforced here rather than in a prompt:
+    Execution is two-phase, and every gate is enforced in the database
+    (migration 008), not only here:
 
-      1. the action exists and is in `approved` state
-      2. an approver is recorded, is active, and their authority covers
-         the action's risk level
-      3. a Postgres advisory lock serialises execution, so two agent
-         replicas cannot both run it
-      4. an already-executed action returns its original result instead
-         of running again
+      1. ops.claim_execution re-checks, under a row lock, that the
+         action is approved, that the approval has not expired, and
+         that the approver is still active with enough authority NOW.
+         It then commits 'executing' with a lease, BEFORE any side
+         effect.
+      2. the executor performs the action, carrying the idempotency key
+         so a real backend can de-duplicate a repeated request
+      3. ops.finish_execution records executed or execution_failed,
+         and resolves the incident only if recovery was verified
+
+    A crash between 1 and 3 leaves a stale lease. Recovering it is
+    recorded as "outcome unknown" and escalated
+    (ops.recover_stale_executions). It is never re-run blindly.
 
     There is deliberately no `approve_action` tool. Approval happens
     through the human CLI (ops/approve.py). An agent that could approve
@@ -1205,11 +1219,10 @@ def execute_approved_action(action_id: int) -> dict:
     a = rows[0]
 
     if a["approval_status"] == "executed":
-        return {"action_id": aid, "status": "already_executed",
-                "executed_at": a["executed_at"].isoformat(),
-                "result": a["execution_result"],
-                "note": "Idempotent: returning the original result."}
-
+        return _already_executed(a)
+    if a["approval_status"] == "executing":
+        return {"action_id": aid, "status": "in_progress",
+                "note": "Another worker holds the execution claim."}
     if a["approval_status"] != "approved":
         raise ApprovalRequired(
             f"action {aid} is '{a['approval_status']}', not 'approved'. "
@@ -1223,61 +1236,79 @@ def execute_approved_action(action_id: int) -> dict:
             f"risk_level={a['risk_level']}"
         )
 
-    # Advisory lock keyed on the action: cheap, automatic release on
-    # disconnect, and it makes concurrent execution impossible rather
-    # than merely unlikely.
-    with db.connect(autocommit=False) as conn:
-        got = conn.execute("SELECT pg_try_advisory_xact_lock(%s) AS ok",
-                           (aid,)).fetchone()
-        if not got["ok"]:
-            conn.rollback()
-            return {"action_id": aid, "status": "locked",
-                    "note": "Another process is executing this action."}
+    worker = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    claim = db.query("SELECT * FROM ops.claim_execution(%s,%s)", (aid, worker))[0]
+    outcome = claim["outcome"]
+    if outcome == "already_executed":
+        return _already_executed(db.query(
+            "SELECT * FROM ops.agent_actions WHERE action_id=%s", (aid,))[0])
+    if outcome == "in_progress":
+        return {"action_id": aid, "status": "in_progress", "note": claim["detail"]}
+    if outcome != "claimed":
+        # expired, approval_revoked, not_approved: recorded by the
+        # database as an event before it answered.
+        raise ApprovalRequired(f"action {aid} cannot execute: {outcome} ({claim['detail']})")
 
-        fresh = conn.execute(
-            "SELECT approval_status FROM ops.agent_actions WHERE action_id=%s",
-            (aid,)).fetchone()
-        if fresh["approval_status"] == "executed":
-            conn.rollback()
-            return {"action_id": aid, "status": "already_executed"}
-
+    try:
         result = _perform(a)
-        # Append an event rather than writing approval columns directly.
-        # record_action_event re-checks that the action really is
-        # approved, so the database refuses an out-of-order execution
-        # even if this code path is wrong.
-        conn.execute(
-            "SELECT ops.record_action_event(%s,'executed',%s,%s,%s)",
-            (aid, "pipeline-ops-agent", "executed after approval",
-             json.dumps(result)))
-        conn.execute(
-            "UPDATE ops.incidents SET status='resolved', closed_at=now() "
-            "WHERE incident_id=%s", (a["incident_id"],))
-        conn.commit()
+        ok = result.get("ok") is True
+    except Exception as exc:
+        result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}
+        ok = False
+    verified = ok and _verify(a, result)
 
-    return {"action_id": aid, "status": "executed", "result": result}
+    incident_status = db.query(
+        "SELECT ops.finish_execution(%s,%s,%s,%s,%s) AS s",
+        (aid, worker, ok, json.dumps(result, default=str), verified))[0]["s"]
+
+    return {"action_id": aid, "status": "executed" if ok else "failed",
+            "verified": verified, "incident_status": incident_status,
+            "result": result}
+
+
+def _already_executed(a: dict) -> dict:
+    return {"action_id": a["action_id"], "status": "already_executed",
+            "executed_at": a["executed_at"].isoformat() if a["executed_at"] else None,
+            "result": a["execution_result"],
+            "note": "Idempotent: returning the original result."}
 
 
 def _perform(action: dict) -> dict:
     """Carry out the remediation.
 
     In this project remediation is simulated: it records what a real
-    executor would have done. Swapping this for calls to Airflow or
-    dbt Cloud is a contained change, because every control around it --
-    approval, risk, locking, audit -- is already enforced above.
+    executor would have done. A real executor (Batch 9) must honour two
+    parts of this contract: pass `idempotency_key` to the backend as
+    its de-duplication id (an Airflow dag_run_id, for instance), and
+    report `ok` honestly. finish_execution resolves nothing on `ok`
+    alone.
     """
     kind = action["action_type"]
     target = action["target_pipeline"]
     payload = action["action_payload"] or {}
     return {
+        "ok": True,
         "simulated": True,
         "action_type": kind,
         "target_pipeline": target,
         "payload": payload,
+        "idempotency_key": action["idempotency_key"],
         "performed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "detail": f"would have issued '{kind}' against "
                   f"{target or 'the platform'}",
     }
+
+
+def _verify(action: dict, result: dict) -> bool:
+    """Check that the platform actually recovered.
+
+    For the simulated executor, the action itself is the recovery, so
+    a successful simulated result counts as verified. Batch 9 replaces
+    this with real checks (the task succeeded, the partition has rows,
+    the quality test passes). Until then, this is the single place
+    where "executed" turns into "resolved".
+    """
+    return bool(result.get("ok")) and bool(result.get("simulated"))
 
 
 # =====================================================================

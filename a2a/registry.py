@@ -19,19 +19,21 @@ import threading
 from dataclasses import dataclass
 
 from a2a.client import A2AClient, RemoteAgent
+from warehouse import settings
 
 DEV_SECRET = "dev-only-shared-secret-change-me"
 DEV_TOKEN = "dev-only-bearer-token-change-me"
 
 
+# settings.get also reads NAME_FILE, so the secrets can be mounted files.
 def _secret(agent_id: str) -> str:
     env = f"A2A_{agent_id.upper().replace('-', '_')}_SECRET"
-    return os.environ.get(env) or os.environ.get("A2A_SECRET") or DEV_SECRET
+    return settings.get(env) or settings.get("A2A_SECRET") or DEV_SECRET
 
 
 def _token(agent_id: str) -> str:
     env = f"A2A_{agent_id.upper().replace('-', '_')}_TOKEN"
-    return os.environ.get(env) or os.environ.get("A2A_TOKEN") or DEV_TOKEN
+    return settings.get(env) or settings.get("A2A_TOKEN") or DEV_TOKEN
 
 
 def using_dev_credentials() -> bool:

@@ -7,6 +7,7 @@ Run the agent against a scenario.
 
     # resume after a human approves
     python -m agent.run --resume <thread_id>
+    python -m agent.run --resume-action <action_id>   # thread found from the incident
 
 The run stops at the approval interrupt and prints how to approve. That
 is the correct ending for a proposal: nothing has changed yet.
@@ -21,7 +22,7 @@ from datetime import date, timedelta
 from agent.graph import build_graph, postgres_checkpointer
 from agent.providers import available, get_planner
 from agent.state import new_state
-from warehouse import failures
+from warehouse import db, failures, settings
 
 BAR = "=" * 74
 
@@ -96,9 +97,20 @@ def run_once(scenario_id: str | None, logical_date: date | None = None,
         print()
         print("  PAUSED      waiting for human approval")
         print(f"              {payload['approve_with']}")
-        print(f"              then: python -m agent.run --resume {thread}")
+        print(f"              then: python -m agent.run --resume-action "
+              f"{payload['action_id']}" + ("" if durable else
+              "   (needs --durable to survive this process)"))
     print(BAR)
     return state
+
+
+def thread_for_action(action_id: int) -> str | None:
+    """The LangGraph thread that proposed an action, from its incident."""
+    rows = db.query(
+        "SELECT i.workflow_thread_id FROM ops.agent_actions a "
+        "JOIN ops.incidents i USING (incident_id) WHERE a.action_id=%s",
+        (action_id,))
+    return rows[0]["workflow_thread_id"] if rows else None
 
 
 def resume(thread_id: str) -> dict:
@@ -123,12 +135,20 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="run the pipeline-ops agent")
     ap.add_argument("--scenario", help="scenario id to inject first")
     ap.add_argument("--resume", metavar="THREAD_ID")
+    ap.add_argument("--resume-action", type=int, metavar="ACTION_ID")
     ap.add_argument("--durable", action="store_true",
                     help="checkpoint to Postgres so interrupts survive exit")
     ap.add_argument("--planners", action="store_true",
                     help="show which planners can run here")
     args = ap.parse_args()
 
+    settings.enforce("agent")
+    if args.resume_action is not None:
+        thread = thread_for_action(args.resume_action)
+        if not thread:
+            raise SystemExit(f"no workflow thread recorded for action {args.resume_action}")
+        resume(thread)
+        return
     if args.planners:
         for name, ok in available().items():
             print(f"  {'available' if ok else 'no api key'}  {name}")

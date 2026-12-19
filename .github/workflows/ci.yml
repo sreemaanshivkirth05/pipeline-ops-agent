@@ -73,6 +73,23 @@ jobs:
       - name: Tests
         run: python -m pytest tests/ -q
 
+      # The gate runs the agent as it should run in production: each
+      # graph node connects as its component's own login, and a missing
+      # login is an error, not a quiet fall back to the superuser. The
+      # passwords are generated per run; nothing is stored.
+      - name: Provision least-privilege logins
+        run: |
+          for r in INVESTIGATOR APPROVER EXECUTOR; do
+            echo "PGUSER_${r}=pipeline_ci_$(echo $r | tr A-Z a-z)" >> "$GITHUB_ENV"
+            pw=$(python -c "import secrets; print(secrets.token_urlsafe(24))")
+            echo "::add-mask::$pw"
+            echo "PGPASSWORD_${r}=$pw" >> "$GITHUB_ENV"
+          done
+          echo "PIPELINE_REQUIRE_DB_ROLES=1" >> "$GITHUB_ENV"
+
+      - name: Create the logins
+        run: python -m warehouse.roles --provision --check
+
       # Three repeats, not one. Running evals once hides exactly the
       # bugs that matter most: order-dependent fixtures and unstable
       # ranking. Both were found this way during development.
