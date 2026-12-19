@@ -1,13 +1,14 @@
 """
 Provision the component database logins.
 
-Migration 008 creates three NOLOGIN group roles. This creates the login
+Migrations 008 and 009 create four NOLOGIN group roles. This creates the login
 users that belong to them, with passwords taken from the environment,
 because a migration is committed to git and a password must never be.
 
     PGUSER_INVESTIGATOR=pipeline_agent     PGPASSWORD_INVESTIGATOR=...
     PGUSER_APPROVER=pipeline_approver_app  PGPASSWORD_APPROVER=...
     PGUSER_EXECUTOR=pipeline_executor_app  PGPASSWORD_EXECUTOR=...
+    PGUSER_API=pipeline_api_app            PGPASSWORD_API=...
 
     python -m warehouse.roles --provision   # create or update the logins
     python -m warehouse.roles --check       # show who may do what
@@ -31,6 +32,7 @@ GROUP_ROLE = {
     "investigator": "pipeline_investigator",
     "approver": "pipeline_approver",
     "executor": "pipeline_executor",
+    "api": "pipeline_api",
 }
 
 _LOGIN_RE = re.compile(r"^[a-z_][a-z0-9_]{2,62}$")
@@ -91,11 +93,15 @@ def privilege_matrix() -> list[dict]:
         ("write approval columns", "UPDATE", "ops.agent_actions"),
         ("insert lifecycle events", "INSERT", "ops.action_events"),
         ("read approver tokens", "SELECT", "ops.approver_credentials"),
+        ("read user credentials", "SELECT", "app.users"),
     ]
     funcs = [
         ("record a proposal event", "ops.record_action_event(bigint,ops.action_event_type,text,text,jsonb)"),
         ("approve / reject", "ops.decide_action(bigint,text,text,text)"),
         ("claim an execution", "ops.claim_execution(bigint,text)"),
+        ("check a password", "app.login(text,text,text)"),
+        ("queue an investigation", "app.enqueue_investigation(text,date,text,text)"),
+        ("claim a job", "app.claim_job(text)"),
         ("dev reset", "ops.dev_reset_agent_state()"),
     ]
     out = []
