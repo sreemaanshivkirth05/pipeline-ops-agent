@@ -2,10 +2,16 @@
 name = "pipeline-ops-agent"
 version = "0.7.0"
 description = "An AI agent that triages and diagnoses data pipeline failures across a 120-pipeline estate"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 [tool.ruff]
 line-length = 88
+# Deliberately one below requires-python. The 3.11 floor comes from
+# fastapi, which only the api/ package imports; everything else still
+# runs on 3.10. Raising this to py311 makes ruff rewrite timezone.utc to
+# datetime.UTC across the warehouse and evals, which would make those
+# modules 3.11-only for no benefit. Raise it when api/ stops being
+# the only reason for the floor.
 target-version = "py310"
 exclude = ["eval_results", ".venv"]
 
@@ -44,7 +50,7 @@ markers = [
 ]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 ignore_missing_imports = true
 # Deliberately not strict. This codebase is honest about where types
 # are loose (tool results are JSON-shaped dicts by design, because that
