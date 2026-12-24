@@ -105,7 +105,8 @@ specialist. A public deployment needs JWS with a published JWKS.
    deactivated or demoted in between stops the execution and sends the
    action back for a fresh decision.
 6. Each component connects as its own Postgres login
-   (`pipeline_investigator`, `pipeline_approver`, `pipeline_executor`).
+   (`pipeline_investigator`, `pipeline_approver`, `pipeline_executor`,
+   and `pipeline_api` for the HTTP API).
    The investigator, which is the login the model's choices run under,
    has no right to decide, execute, read token hashes or disable
    triggers.
@@ -186,6 +187,8 @@ tamper-evident, and says so.
   `_verify()` accepts the simulation as recovery. Wiring them to
   Airflow or dbt Cloud is a contained change precisely because every
   control around them is already enforced.
-- **User authentication beyond tokens.** There is no SSO or web login
-  yet. A leaked approver token can approve within that approver's
-  authority until it expires or is revoked.
+- **Strong user authentication.** The HTTP API signs people in with a
+  password that the database verifies ([BATCH3_API.md](BATCH3_API.md)).
+  There is no SSO or second factor. A leaked approver token or session
+  can approve within that person's authority until it expires or is
+  revoked.

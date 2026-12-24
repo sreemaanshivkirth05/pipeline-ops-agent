@@ -2,8 +2,14 @@
 psycopg[binary]>=3.2,<4      # Postgres driver
 mcp>=2.0,<3                  # Model Context Protocol SDK (2.x: MCPServer)
 
+# HTTP API
+fastapi>=0.168,<1
+uvicorn>=0.31
+psycopg-pool>=3.2,<4
+
 # Development
 pytest>=8.0
+httpx2>=2.10                 # FastAPI's TestClient
 pgserver>=0.1.4              # self-contained Postgres for sandboxes without Docker
 pyarrow>=15.0                # reads TLC parquet footers (warehouse/tlc.py)
 

@@ -79,7 +79,7 @@ jobs:
       # passwords are generated per run; nothing is stored.
       - name: Provision least-privilege logins
         run: |
-          for r in INVESTIGATOR APPROVER EXECUTOR; do
+          for r in INVESTIGATOR APPROVER EXECUTOR API; do
             echo "PGUSER_${r}=pipeline_ci_$(echo $r | tr A-Z a-z)" >> "$GITHUB_ENV"
             pw=$(python -c "import secrets; print(secrets.token_urlsafe(24))")
             echo "::add-mask::$pw"

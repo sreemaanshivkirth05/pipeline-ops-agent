@@ -53,11 +53,12 @@ def _applied() -> set[str]:
 def reset() -> None:
     """Drop all project schemas. Destructive; dev only."""
     with db.connect() as conn:
+        conn.execute("DROP SCHEMA IF EXISTS app CASCADE")
         conn.execute("DROP SCHEMA IF EXISTS workflow CASCADE")
         conn.execute("DROP SCHEMA IF EXISTS ops CASCADE")
         conn.execute("DROP SCHEMA IF EXISTS meta CASCADE")
         conn.execute("DROP SCHEMA IF EXISTS warehouse CASCADE")
-    print("  dropped schemas: warehouse, meta, ops, workflow")
+    print("  dropped schemas: warehouse, meta, ops, workflow, app")
 
 
 def apply_pending() -> int:

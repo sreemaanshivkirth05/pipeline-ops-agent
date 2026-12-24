@@ -27,3 +27,6 @@ dashboard.html
 
 # Recorded transcripts (regenerate with: python -m ops.record_run)
 recorded_run.json
+
+# Code-graph report (generated; 2.5 MB of HTML and JSON)
+graphify-out/

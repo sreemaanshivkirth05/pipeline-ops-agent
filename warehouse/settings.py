@@ -26,7 +26,10 @@ from pathlib import Path
 _DEV_VALUES = {"postgres", "password", "admin", "secret", "changeme", ""}
 _PLACEHOLDER_MARKERS = ("change-me", "change_me", "dev-only")
 
-ROLES = ("investigator", "approver", "executor")
+ROLES = ("investigator", "approver", "executor", "api")
+# What the agent-side entrypoints need. The API and its worker each name
+# their own set, and refuse to hold a login that belongs to the other.
+AGENT_ROLES = ("investigator", "approver", "executor")
 
 
 def get(name: str, default: str | None = None) -> str | None:
@@ -74,20 +77,33 @@ def _is_dev_value(value: str | None) -> bool:
     return v in _DEV_VALUES or any(m in v for m in _PLACEHOLDER_MARKERS)
 
 
-def production_violations() -> list[str]:
-    """Everything production would refuse, as one line each."""
+def production_violations(roles: tuple[str, ...] = AGENT_ROLES,
+                          forbidden: tuple[str, ...] = (), *,
+                          base: bool = True, a2a: bool = True) -> list[str]:
+    """Everything production would refuse, as one line each.
+
+    `roles` are the logins the component needs and `forbidden` the ones
+    it must not be given. `base=False` is for a component that never
+    uses the base PG* connection, and so should not hold it either.
+    """
     out: list[str] = []
-    if _is_dev_value(get("PGPASSWORD")):
-        out.append("PGPASSWORD is unset or a development default")
-    if (get("PGUSER") or "postgres") == "postgres":
-        out.append("PGUSER is the postgres superuser; connect as a component role")
-    for role in ROLES:
+    if base:
+        if _is_dev_value(get("PGPASSWORD")):
+            out.append("PGPASSWORD is unset or a development default")
+        if (get("PGUSER") or "postgres") == "postgres":
+            out.append("PGUSER is the postgres superuser; connect as a component role")
+    elif get("PGPASSWORD"):
+        out.append("PGPASSWORD is set, but this component does not use the base connection")
+    for role in forbidden:
+        if role_credentials(role) is not None:
+            out.append(f"PGUSER_{role.upper()} is set, but this component must not hold that login")
+    for role in roles:
         creds = role_credentials(role)
         if creds is None:
             out.append(f"PGUSER_{role.upper()} is not set: least-privilege roles are required")
         elif _is_dev_value(creds[1]):
             out.append(f"PGPASSWORD_{role.upper()} is unset or a development default")
-    for name in ("A2A_SECRET", "A2A_TOKEN"):
+    for name in ("A2A_SECRET", "A2A_TOKEN") if a2a else ():
         if _is_dev_value(get(name)):
             out.append(f"{name} is unset or a development default")
     if get("PIPELINE_DEMO_IDENTITIES"):
@@ -95,11 +111,14 @@ def production_violations() -> list[str]:
     return out
 
 
-def enforce(component: str) -> None:
-    """Refuse to start a production component on development settings."""
+def enforce(component: str, *args, **kwargs) -> None:
+    """Refuse to start a production component on development settings.
+
+    Extra arguments go to production_violations.
+    """
     if not is_production():
         return
-    problems = production_violations()
+    problems = production_violations(*args, **kwargs)
     if problems:
         lines = "\n  - ".join(problems)
         raise SystemExit(

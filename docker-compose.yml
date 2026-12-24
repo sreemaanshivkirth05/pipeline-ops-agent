@@ -54,6 +54,35 @@ services:
       - "8801:8801"
       - "8802:8802"
 
+  api:
+    build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *db_env
+      API_CORS_ORIGINS: ${API_CORS_ORIGINS:-}
+    command: python -m api.serve --host 0.0.0.0
+    ports:
+      # This machine only. It is plain HTTP, and passwords cross it.
+      - "127.0.0.1:8000:8000"
+
+  worker:
+    build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *db_env
+      PLANNER: ${PLANNER:-rules}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      A2A_SECRET: ${A2A_SECRET:-dev-only-shared-secret-change-me}
+      A2A_TOKEN: ${A2A_TOKEN:-dev-only-bearer-token-change-me}
+      A2A_SCHEMA_ANALYST_URL: http://schema-analyst:8801/
+      A2A_IMPACT_ANALYST_URL: http://schema-analyst:8802/
+    command: python -m api.worker
+
   agent:
     build: .
     depends_on:

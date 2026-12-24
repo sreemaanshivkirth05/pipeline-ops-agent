@@ -1,7 +1,7 @@
 # Targets are the project's actual workflow. `make check` is what CI
 # runs and what every commit must leave passing.
 
-.PHONY: help setup db migrate seed reset roles test lint evals holdout gate demo agent specialists clean check config
+.PHONY: help setup db migrate seed reset roles test lint evals holdout gate demo agent api worker specialists clean check config
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -51,6 +51,12 @@ demo:           ## walk one incident end to end without an LLM
 
 console:        ## live operator console -- watch a run, then approve or reject
 	python -m ops.live --scenario upstream_cascade --demo-identities
+
+api:            ## serve the HTTP API on http://127.0.0.1:8000/docs
+	python -m api.serve
+
+worker:         ## run the jobs the API queues
+	python -m api.worker
 
 agent:          ## run the agent against one scenario
 	python -m agent.run --scenario upstream_cascade

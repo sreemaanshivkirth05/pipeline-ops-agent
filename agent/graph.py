@@ -642,9 +642,14 @@ def postgres_checkpointer():
     rebuilt here without PGPASSWORD, which failed on any database with
     a password, the shipped docker-compose one included (F7). Tables
     live in the `workflow` schema from migration 008.
+
+    The connection acts as the group role, so the tables belong to the
+    group and not to whichever login happened to start first. Otherwise
+    a database first used as the superuser refuses the component login.
     """
     from langgraph.checkpoint.postgres import PostgresSaver
-    conn = db.dsn("investigator", options="-c search_path=workflow")
+    conn = db.dsn("investigator", options="-c search_path=workflow "
+                                         "-c role=pipeline_investigator")
     cm = PostgresSaver.from_conn_string(conn)
     saver = cm.__enter__()
     saver.setup()
